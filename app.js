@@ -281,11 +281,11 @@ function drawNav(cur) {
 }
 function route() {
   const id = location.hash.slice(1); if (id === 'main') return;
-  const cur = mods.find(m => m.id === id) || mods[0];
+  const at = id && $(id), cur = (at && at.closest('.mod')) || mods[0];
   mods.forEach(m => m.hidden = m !== cur); drawNav(cur);
   document.title = cur.dataset.title + ' · Data pipelines at scale';
   cur.querySelectorAll('.lab').forEach(l => { const k = l.id.slice(4); if (!built[k]) { built[k] = 1; labs[k](l); } });
-  window.scrollTo(0, 0);
+  at && at !== cur ? at.scrollIntoView() : window.scrollTo(0, 0);
 }
 mods.forEach((m, i) => {
   const bar = h('div', { class: 'done' });
