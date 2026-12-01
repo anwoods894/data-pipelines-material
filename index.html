@@ -17,6 +17,7 @@
 <p class="lede">How distributed data systems work, why pipelines slow down or fail, and how to design them. Assumes you can write DataFrame code or SQL. No knowledge of the internals needed.</p>
 <h2>How to use it</h2>
 <ul>
+<li><b>Start with the goal.</b> Each module opens with the skill it teaches, why it is useful and what you can do by the end. Return to that list to check yourself.</li>
 <li><b>Predict before you press.</b> Most labs ask for a guess first.</li>
 <li><b>Answer out loud before you reveal.</b> Each "Check yourself" answer ends with follow-ups that change the problem. Try those too.</li>
 <li><b>Read the modules in order</b> if you have time. Each one lists the terms it reuses, so you can also start anywhere.</li>
@@ -53,22 +54,38 @@
 </ul>
 <h2>What it covers</h2>
 <div class="scroll"><table>
-<tr><th>Module</th><th>Question it answers</th><th></th></tr>
-<tr><td>1. Thinking in volumes</td><td>How big is this problem?</td><td><a href="#volumes">Open</a></td></tr>
-<tr><td>2. Storage and layout</td><td>Why does one query read 2 GB and another 2 TB?</td><td><a href="#storage">Open</a></td></tr>
-<tr><td>3. How a distributed job runs</td><td>What happens after you call an action?</td><td><a href="#jobs">Open</a></td></tr>
-<tr><td>4. Shuffles, joins and skew</td><td>Why is the last task still running?</td><td><a href="#shuffles">Open</a></td></tr>
-<tr><td>5. Diagnosing jobs</td><td>What do you check first?</td><td><a href="#diagnosis">Open</a></td></tr>
-<tr><td>6. Pipelines you can trust</td><td>What if it fails halfway, or runs twice?</td><td><a href="#trust">Open</a></td></tr>
-<tr><td>7. Streaming</td><td>When is batch too slow?</td><td><a href="#streaming">Open</a></td></tr>
-<tr><td>8. Data for machine learning</td><td>Is this training set correct?</td><td><a href="#mldata">Open</a></td></tr>
-<tr><td>9. Designing a whole system</td><td>How do you get from a vague brief to a design you can defend?</td><td><a href="#design">Open</a></td></tr>
+<tr><th>Module</th><th>Skill</th><th>Question it answers</th></tr>
+<tr><td><a href="#volumes">1. Thinking in volumes</a></td><td>Estimate size and resources, and let them choose the design</td><td>How big is this problem?</td></tr>
+<tr><td><a href="#storage">2. Storage and layout</a></td><td>Arrange data so that little of it is read</td><td>Why does one query read 2 GB and another 2 TB?</td></tr>
+<tr><td><a href="#jobs">3. How a distributed job runs</a></td><td>Predict from code what the machines will do</td><td>What happens after you call an action?</td></tr>
+<tr><td><a href="#shuffles">4. Shuffles, joins and skew</a></td><td>Move less data, and spread work evenly</td><td>Why is the last task still running?</td></tr>
+<tr><td><a href="#diagnosis">5. Diagnosing jobs</a></td><td>Work from evidence to cause</td><td>What do you check first?</td></tr>
+<tr><td><a href="#trust">6. Pipelines you can trust</a></td><td>Stay correct through failures, reruns and late data</td><td>What if it fails halfway, or runs twice?</td></tr>
+<tr><td><a href="#streaming">7. Streaming</a></td><td>Decide whether it is needed, and keep it correct</td><td>When is batch too slow?</td></tr>
+<tr><td><a href="#mldata">8. Data for machine learning</a></td><td>Use only what was known at prediction time</td><td>Is this training set correct?</td></tr>
+<tr><td><a href="#design">9. Designing a whole system</a></td><td>Turn a vague request into a design you can defend</td><td>How do you get from a vague brief to a design you can defend?</td></tr>
 </table></div>
 </section>
 
 <section class="mod" id="volumes" data-title="Thinking in volumes" data-num="1" data-min="30">
 <h1>Thinking in volumes</h1>
 <p class="lede">Before choosing how to build a pipeline, work out roughly how much data it must handle and how much machinery that needs.</p>
+<h2>Goal of this module</h2>
+<p class="key"><b>The skill:</b> Go from a vague description to rough numbers in a few minutes, compare them with what machines can do, and say what that rules in or out.</p>
+<h3>Why it is useful</h3>
+<ul>
+<li><b>It chooses between designs.</b> The same words can describe 1 GB a day or 100 TB. The first needs a script; the second needs many machines and careful layout.</li>
+<li><b>It finds the hard part.</b> Often one number is near a limit and the rest are not. That is where design effort belongs.</li>
+<li><b>It prevents building too much.</b> Many systems described as "big data" fit on one machine.</li>
+<li><b>It tells you when something is wrong.</b> If a job should take 3 minutes and takes 9 hours, the amount of data is not the cause.</li>
+</ul>
+<p><b>Without it:</b> A team spends a month building on 20 machines for data that one laptop could read in a minute. Or it plans a nightly calculation that would take 290 days, and finds out after building it.</p>
+<h3>By the end you can</h3>
+<ul>
+<li>Estimate rate, size, storage, work and cost from a short description.</li>
+<li>Name the number closest to a limit, and what it forces.</li>
+<li>Say when one machine is enough.</li>
+</ul>
 <h2>What you are estimating</h2>
 <p>Someone describes a system in words: "we log every product view and want a daily report." You turn that into two kinds of number:</p>
 <ul>
@@ -85,16 +102,7 @@
 <tr><td>Work</td><td>Slot-seconds</td><td>How many machines meet the deadline, and at what cost?</td></tr>
 </table></div>
 <p>A <dfn>slot</dfn> here is one core doing one task. A <dfn>slot-second</dfn> is one slot working for one second.</p>
-<h2>The skill, and why it is useful</h2>
-<p class="key"><b>The skill:</b> go from a vague description to rough numbers in a few minutes, compare them with what machines can do, and say what that rules in or out.</p>
-<ul>
-<li><b>It chooses between designs.</b> The same words can describe 1 GB a day or 100 TB. The first needs a script; the second needs a cluster, careful layout and incremental work.</li>
-<li><b>It finds the hard part.</b> Often one number is near a limit and the rest are not. That is where design effort belongs.</li>
-<li><b>It prevents building too much.</b> Many systems described as "big data" fit on one machine.</li>
-<li><b>It catches impossible plans early</b>, before anyone builds them.</li>
-<li><b>It tells you when something is wrong.</b> If a job should take 3 minutes and takes 9 hours, the cause is not the amount of data (Module 5).</li>
-</ul>
-<h3>An example: one brief, two answers</h3>
+<h2>An example: one brief, two answers</h2>
 <p>"For each user, score every product each night and store the results." The rule is the same for both shops below. Each stored score takes about 12 bytes.</p>
 <div class="scroll"><table>
 <tr><th></th><th>Small shop</th><th>Large shop</th></tr>
@@ -221,6 +229,22 @@
 <section class="mod" id="storage" data-title="Storage and layout" data-num="2" data-min="40">
 <h1>Storage and layout</h1>
 <p class="lede">The cheapest byte is the one you never read. Layout decides how many bytes a query can skip.</p>
+<h2>Goal of this module</h2>
+<p class="key"><b>The skill:</b> Choose how data is arranged in files, so that the questions people ask most often read as little of it as possible.</p>
+<h3>Why it is useful</h3>
+<ul>
+<li><b>It is often the largest saving available.</b> Skipping data can make a query a hundred times cheaper without changing its code.</li>
+<li><b>It lasts.</b> Layout is chosen once and affects every later query. Changing it means rewriting the data.</li>
+<li><b>It affects safety as well as speed.</b> It decides whether readers can see half-finished updates, and whether old versions can be recovered.</li>
+</ul>
+<p><b>Without it:</b> A table is split into one folder per product. Every query on it spends longer opening 73 million tiny files than reading their contents.</p>
+<h3>By the end you can</h3>
+<ul>
+<li>Explain why a query reads far more than it returns.</li>
+<li>Choose a format, folders and sort order from a list of common queries.</li>
+<li>Predict which queries a layout helps and which it does not.</li>
+<li>Make schema changes that do not break readers.</li>
+</ul>
 <h2>Rows or columns</h2>
 <ul>
 <li>A <dfn>row format</dfn> keeps each row's values together. Good for writing, and for reading whole rows.</li>
@@ -377,6 +401,23 @@
 <section class="mod" id="jobs" data-title="How a distributed job runs" data-num="3" data-min="60">
 <h1>How a distributed job runs</h1>
 <p class="lede">You write a few lines. The engine turns them into a plan, the plan into stages, and the stages into thousands of tasks.</p>
+<h2>Goal of this module</h2>
+<p class="key"><b>The skill:</b> Look at a few lines of code and predict what the machines will do: how the work is divided, what has to wait, where data moves and what must fit in memory.</p>
+<h3>Why it is useful</h3>
+<ul>
+<li><b>You can reason about speed before running anything.</b> Two pieces of code with the same result may differ a hundredfold in cost.</li>
+<li><b>You can tell which resource is missing.</b> More machines, more memory and more divisions of the work solve different problems.</li>
+<li><b>You can make sense of what the system reports.</b> Its errors and screens describe the internal pieces, not your code.</li>
+<li><b>It transfers.</b> Other engines use different names for the same ideas.</li>
+</ul>
+<p><b>Without it:</b> A job is slow, so its cluster is doubled. Nothing changes, because the work had been divided into only 50 pieces and most machines were already idle.</p>
+<h3>By the end you can</h3>
+<ul>
+<li>Count the stages and tasks that a query will create.</li>
+<li>Estimate memory per task and say when it will run short.</li>
+<li>Explain what happens when a machine is lost.</li>
+<li>Say why code in Python can be fast or slow.</li>
+</ul>
 <h2>Terms used here</h2>
 <div class="scroll"><table>
 <tr><th>Term</th><th>Meaning</th></tr>
@@ -630,6 +671,22 @@ result.write.mode("overwrite").parquet("/shop/mobile_views/2026-03-01")</pre>
 <section class="mod" id="shuffles" data-title="Shuffles, joins and skew" data-num="4" data-min="60">
 <h1>Shuffles, joins and skew</h1>
 <p class="lede">Moving data is usually the most expensive thing a distributed job does. Moving it unevenly is the most common reason the last task never seems to finish.</p>
+<h2>Goal of this module</h2>
+<p class="key"><b>The skill:</b> Predict when rows must move between machines, estimate what that costs, and choose a way to move less or spread the work more evenly.</p>
+<h3>Why it is useful</h3>
+<ul>
+<li><b>Moving data is usually the largest cost</b> in a distributed job, so this is where most large improvements come from.</li>
+<li><b>Uneven work is the most common reason for a job that will not finish.</b> Adding machines does not fix it.</li>
+<li><b>Join mistakes cause wrong answers as well as slow ones.</b> Duplicated keys multiply rows without any error.</li>
+</ul>
+<p><b>Without it:</b> 199 of 200 tasks finish in a minute and the last runs for an hour, because a fifth of all rows share one key. The team adds machines, pays more, and still waits an hour.</p>
+<h3>By the end you can</h3>
+<ul>
+<li>Choose a join method from sizes and memory.</li>
+<li>Choose a number of partitions by calculation.</li>
+<li>Find a hot key, and choose a fix that does not change the answer.</li>
+<li>Say which operations are not affected by one.</li>
+</ul>
 <h2>Terms reused from Module 3</h2>
 <div class="scroll"><table>
 <tr><th>Term</th><th>Meaning</th></tr>
@@ -879,6 +936,23 @@ joined = views.join(prices, ["product_id", "salt"])</pre>
 <section class="mod" id="diagnosis" data-title="Diagnosing slow and failing jobs" data-num="5" data-min="45">
 <h1>Diagnosing slow and failing jobs</h1>
 <p class="lede">Find where the time goes before changing anything. Most wasted effort comes from tuning the wrong stage.</p>
+<h2>Goal of this module</h2>
+<p class="key"><b>The skill:</b> Find why a job is slow or failing by working from evidence to cause, instead of trying settings until something helps.</p>
+<h3>Why it is useful</h3>
+<ul>
+<li><b>It saves the most time when time is short.</b> Incidents happen with people waiting.</li>
+<li><b>Symptoms mislead.</b> "Out of memory" has several causes that need opposite fixes.</li>
+<li><b>It makes your reasoning checkable.</b> Others can follow the evidence, disagree, and help.</li>
+<li><b>It finds waste.</b> The same evidence shows where money is spent on idle machines.</li>
+</ul>
+<p><b>Without it:</b> Someone doubles the memory after a failure and the job passes. The cause was one customer growing quickly, so it fails again next month at twice the price.</p>
+<h3>By the end you can</h3>
+<ul>
+<li>Use three numbers to tell uneven work, too much work and waiting apart.</li>
+<li>Match a symptom to likely causes, and name a cheap test for each.</li>
+<li>Restore service first, then fix the cause and prevent a repeat.</li>
+<li>Prove that a fix worked and did not change the output.</li>
+</ul>
 <h2>Terms reused</h2>
 <div class="scroll"><table>
 <tr><th>Term</th><th>Meaning</th></tr>
@@ -1005,6 +1079,23 @@ joined = views.join(prices, ["product_id", "salt"])</pre>
 <section class="mod" id="trust" data-title="Pipelines you can trust" data-num="6" data-min="50">
 <h1>Pipelines you can trust</h1>
 <p class="lede">Every pipeline will fail halfway, run twice and receive late data. A good one gives the right answer anyway, or says clearly that it cannot.</p>
+<h2>Goal of this module</h2>
+<p class="key"><b>The skill:</b> Design pipelines that give the right answer after failures, repeated runs, late data and changes upstream, or that stop and say clearly that they cannot.</p>
+<h3>Why it is useful</h3>
+<ul>
+<li><b>Wrong data is worse than missing data.</b> A failed job is noticed; a wrong number is acted upon.</li>
+<li><b>Failure is normal.</b> Any pipeline that runs daily will sometimes stop halfway and be run again.</li>
+<li><b>Past data must be rebuilt.</b> Bugs are found late, so you need a safe way to run old dates again.</li>
+<li><b>It lets other teams depend on you</b>, and lets you change things without breaking them.</li>
+</ul>
+<p><b>Without it:</b> A job fails at 60%, someone presses rerun, and that day's sales are reported 60% too high. Nobody notices until the figures are presented.</p>
+<h3>By the end you can</h3>
+<ul>
+<li>Choose a way of writing that is safe to repeat.</li>
+<li>Handle late, corrected and deleted rows.</li>
+<li>Plan a rebuild of past data.</li>
+<li>Choose checks, decide which should block, and set sensible alert levels.</li>
+</ul>
 <h2>Orchestration</h2>
 <ul>
 <li>An <dfn>orchestrator</dfn> starts pipeline steps in the right order, retries them and records what happened.</li>
@@ -1153,6 +1244,22 @@ joined = views.join(prices, ["product_id", "salt"])</pre>
 <section class="mod" id="streaming" data-title="Streaming" data-num="7" data-min="45">
 <h1>Streaming</h1>
 <p class="lede">Batch asks "what happened in this finished period?" Streaming has to answer while events are still arriving, late and out of order.</p>
+<h2>Goal of this module</h2>
+<p class="key"><b>The skill:</b> Decide whether results are needed continuously, and if so, produce correct ones from events that arrive late, out of order or twice.</p>
+<h3>Why it is useful</h3>
+<ul>
+<li><b>It prevents unnecessary cost.</b> Continuous systems are harder to build and run, and often are not needed.</li>
+<li><b>It makes a hidden choice visible.</b> Waiting longer gives complete answers; waiting less gives fast ones. Someone must choose.</li>
+<li><b>It explains puzzling numbers.</b> False spikes, missing counts and double counts usually come from delays and restarts.</li>
+</ul>
+<p><b>Without it:</b> A live chart counts events when they are processed. After a 30-minute outage it shows a huge spike in sales, and an automatic price rule reacts to a surge that never happened.</p>
+<h3>By the end you can</h3>
+<ul>
+<li>Argue for batch or streaming from how the result is used.</li>
+<li>Choose a window and how long to wait for late events.</li>
+<li>Estimate how much must be remembered, and how long catching up takes.</li>
+<li>Explain what "exactly once" does and does not promise.</li>
+</ul>
 <h2>Terms reused</h2>
 <div class="scroll"><table>
 <tr><th>Term</th><th>Meaning</th></tr>
@@ -1303,6 +1410,23 @@ joined = views.join(prices, ["product_id", "salt"])</pre>
 <section class="mod" id="mldata" data-title="Data for machine learning" data-num="8" data-min="55">
 <h1>Data for machine learning</h1>
 <p class="lede">A pipeline can run perfectly and still produce a training set that is wrong. Most such errors are about time: using something before it was known.</p>
+<h2>Goal of this module</h2>
+<p class="key"><b>The skill:</b> Build training data that contains only what would have been known when each prediction was made, and keep it consistent with the data used in live predictions.</p>
+<h3>Why it is useful</h3>
+<ul>
+<li><b>These errors raise no alarm.</b> The pipeline succeeds and offline results look <em>better</em>, so the problem is found after release.</li>
+<li><b>Data limits the model.</b> A better algorithm cannot repair a wrong label or a feature from the future.</li>
+<li><b>It makes results reproducible.</b> You can say exactly which data produced a model, and rebuild it.</li>
+<li><b>It supports privacy duties</b>, such as deleting one person's data everywhere.</li>
+</ul>
+<p><b>Without it:</b> A model predicts morning purchases using that day's total views, including the afternoon's. It looks excellent in testing and adds nothing when used.</p>
+<h3>By the end you can</h3>
+<ul>
+<li>State what one row means, when its prediction is made and when its label is known.</li>
+<li>Join features by the time they became available, at scale.</li>
+<li>Find why good offline results do not appear live.</li>
+<li>Choose how to sample, split, version and monitor the data.</li>
+</ul>
 <h2>Terms</h2>
 <div class="scroll"><table>
 <tr><th>Term</th><th>Meaning</th></tr>
@@ -1490,6 +1614,22 @@ joined = views.join(prices, ["product_id", "salt"])</pre>
 <section class="mod" id="design" data-title="Designing a whole system" data-num="9" data-min="80">
 <h1>Designing a whole system</h1>
 <p class="lede">Briefs are vague on purpose or by accident. A method gives you somewhere to start, and makes your reasoning easy for others to follow and challenge.</p>
+<h2>Goal of this module</h2>
+<p class="key"><b>The skill:</b> Take a vague request, find out what matters, and arrive at a complete design whose choices you can explain and defend.</p>
+<h3>Why it is useful</h3>
+<ul>
+<li><b>It joins the other skills.</b> Real problems do not say which module they belong to.</li>
+<li><b>It puts effort in the right place.</b> Starting from the decision the output supports stops you building the wrong thing well.</li>
+<li><b>It makes disagreement productive.</b> Stated assumptions and rejected alternatives give others something precise to challenge.</li>
+</ul>
+<p><b>Without it:</b> Asked to "show how products are performing", a team builds a live streaming system. The buyers look at it once, at 08:00, and needed a daily table they could trust.</p>
+<h3>By the end you can</h3>
+<ul>
+<li>Ask the few questions whose answers change the design.</li>
+<li>Work from output back to sources, using numbers.</li>
+<li>Go deep on the part most likely to fail.</li>
+<li>Cover failure, checking, cost and what you left out, without being asked.</li>
+</ul>
 <h2>A method in seven steps</h2>
 <div class="scroll"><table>
 <tr><th>Step</th><th>Produce</th><th>Share of 35 min</th></tr>
