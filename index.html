@@ -487,26 +487,45 @@ move          all Toys to one task, all Books to another
 add           Toys 2 + 1 = 3                Books 1 + 2 = 3</pre>
 <p>The first three steps need no contact between tasks. Only the totals do, and counting first means only 4 small rows move.</p>
 <h2 id="mapreduce">MapReduce: the idea underneath</h2>
-<p><dfn>MapReduce</dfn> is a way of writing calculations over more data than one machine holds, and the systems that run it (Google, 2004; then Hadoop). The programmer writes two functions and the system does the rest.</p>
-<pre>map(click):  if mobile: emit (category, 1)          reduce(category, values):  emit (category, sum(values))</pre>
-<ol>
-<li><b>Split</b> the input: one map task per piece.</li>
-<li><b>Map</b> each record to (key, value) pairs, with no contact between tasks.</li>
-<li><b>Combine</b> (optional): add up equal keys within the task.</li>
-<li><b>Shuffle and sort:</b> send each pair to reduce task hash(key) mod R, where R is the number of reduce tasks.</li>
-<li><b>Reduce:</b> one call per key, with all its values.</li>
-<li><b>Write</b> to shared storage.</li>
-</ol>
-<p><b>Why it scales:</b> map tasks are independent, reduce tasks are independent per key, and a failed task can be rerun. Only the shuffle needs communication.</p>
+<p><b>The problem:</b> you want the number of views per product, but the clicks are spread over 100 machines. No machine can hold them all, and each has only some of any product's clicks.</p>
+<p class="key"><b>MapReduce</b> is a method for doing one large calculation on many machines, in three steps. <b>Map:</b> each machine works on its own piece of the data and labels each result with a key. <b>Shuffle:</b> results with the same key are sent to the same machine. <b>Reduce:</b> that machine combines them into the answer for that key.</p>
+<p><b>Like counting votes.</b> Each polling station sorts its own ballots by candidate (map). All the bundles for one candidate go to one table (shuffle). Each table adds up its bundles (reduce). No one ever handles all the ballots.</p>
+<h3>Step by step: views per product</h3>
+<p>Six clicks on three machines. The key is the product, and each click is worth 1.</p>
+<pre>            machine 1          machine 2          machine 3
+clicks      p3  p1             p3  p3             p1  p8
+
+MAP         (p3,1) (p1,1)      (p3,1) (p3,1)      (p1,1) (p8,1)
+            each machine alone: no communication
+
+SHUFFLE     machine 1 gets     machine 2 gets     machine 3 gets
+            p1: 1, 1           p3: 1, 1, 1        p8: 1
+            every value for one key is now in one place
+
+REDUCE      p1 = 2             p3 = 3             p8 = 1</pre>
+<h3>What you write, and what the system does</h3>
+<p>You write two small functions. A <dfn>key</dfn> is the label that says which results belong together: whatever you would group by.</p>
+<pre>def map(click):              return (click.product_id, 1)
+def reduce(product, values): return (product, sum(values))</pre>
+<p>The system splits the data, runs the functions on every machine, does the shuffle, and reruns work that fails. Other questions need only a different key and value:</p>
 <div class="scroll"><table>
-<tr><th></th><th>Hadoop MapReduce</th><th>Spark</th></tr>
-<tr><td>Program</td><td>One map and one reduce; longer work is a chain of jobs</td><td>Any graph of steps</td></tr>
-<tr><td>Between steps</td><td>Writes to shared storage, with copies</td><td>Narrow steps flow together; shuffles use local disk</td></tr>
-<tr><td>Reuse</td><td>Read again</td><td>Can keep in memory</td></tr>
-<tr><td>Tasks</td><td>Traditionally a new process each</td><td>Threads in running executors</td></tr>
-<tr><td>Plan</td><td>By the programmer</td><td>By an optimiser</td></tr>
+<tr><th>Question</th><th>Key</th><th>Value</th><th>Reduce</th></tr>
+<tr><td>Revenue per user</td><td>user_id</td><td>Price</td><td>Add</td></tr>
+<tr><td>Latest view per product</td><td>product_id</td><td>Time</td><td>Take the largest</td></tr>
+<tr><td>Average price per category</td><td>category</td><td>(price, 1)</td><td>Add both parts, then divide</td></tr>
 </table></div>
-<p>"Spark is in memory" is only part of it: shuffles still use disk. A Spark groupBy is map, combine, shuffle, reduce. The stage writing a shuffle is its <b>map side</b>; the stage reading it is its <b>reduce side</b>.</p>
+<h3>Why it works, and its limits</h3>
+<ul>
+<li>Map work is independent, so more machines do more at once, and a failed piece can be rerun alone. Reduce work is independent <em>per key</em>.</li>
+<li><b>The shuffle is the expensive step</b>, because only it uses the network. A <dfn>combine</dfn> step shrinks it: machine 2 can add its own clicks first and send (p3, 2).</li>
+<li>If one key has most of the values, its machine does most of the work: skew (Module 4).</li>
+</ul>
+<h3>MapReduce and Spark</h3>
+<ul>
+<li>The name also means the systems built for it: Google's (2004) and Hadoop's. Each job was one map and one reduce, and wrote its result to shared storage. Longer work was a chain of such jobs.</li>
+<li><b>Spark uses the same idea.</b> <code>groupBy("product_id").count()</code> is map, combine, shuffle, reduce. The stage that writes a shuffle is the <b>map side</b>; the stage that reads it is the <b>reduce side</b>.</li>
+<li>Spark is usually faster because it runs a whole graph of steps as one job, avoids writing to shared storage between them, can keep data in memory, and optimises the plan. It still uses local disk for shuffles.</li>
+</ul>
 <h2>Nothing happens until an action</h2>
 <ul>
 <li>A <dfn>transformation</dfn> (<code>where</code>, <code>join</code>, <code>groupBy</code>) describes a new dataset. An <dfn>action</dfn> (<code>write</code>, <code>count</code>, <code>collect</code>, <code>show</code>) asks for a result and starts work.</li>
@@ -526,10 +545,30 @@ add           Toys 2 + 1 = 3                Books 1 + 2 = 3</pre>
 <ul>
 <li>The <dfn>driver</dfn> is one process. It runs your program, builds the plan, sends out tasks and tracks them.</li>
 <li>An <dfn>executor</dfn> is a worker process with memory and several <dfn>task slots</dfn>, normally one per core.</li>
-<li>A <dfn>task</dfn> is one stage's work on one partition. A slot runs one task at a time.</li>
 <li>The <dfn>cluster manager</dfn> supplies the machines. It may add or remove executors during a run.</li>
 </ul>
-<p>So for one stage, the number of partitions is the <em>most</em> tasks that can run at once, and the number of slots is the most that <em>do</em>.</p>
+<h3>Job, stage and task</h3>
+<p>The driver divides the work into three levels:</p>
+<div class="scroll"><table>
+<tr><th></th><th>What it is</th><th>What creates it</th><th>How many</th></tr>
+<tr><td><dfn>Job</dfn></td><td>All the work needed to produce the result of one action</td><td>An action: write, count, collect, show</td><td>At least one per action. Spark may add others, for example to build a broadcast table</td></tr>
+<tr><td><dfn>Stage</dfn></td><td>A run of steps that each partition can go through without needing rows from another partition</td><td>A shuffle: it ends one stage and starts the next</td><td>For a simple chain of steps, the number of shuffles + 1</td></tr>
+<tr><td><dfn>Task</dfn></td><td>One stage's steps, run on one partition, in one slot, on one executor</td><td>A partition</td><td>One per partition in the stage</td></tr>
+</table></div>
+<p>For <code>clicks.where("device = 'mobile'").groupBy("category").count().collect()</code>, if clicks had a category column:</p>
+<pre>1 job        one action: collect()
+├─ stage 1   scan, filter, partial count, write shuffle
+│            160 tasks, one per input partition
+│            ── shuffle by category ──
+└─ stage 2   read shuffle, final count, send to driver
+             200 tasks, one per shuffle partition</pre>
+<ul>
+<li><b>Tasks in a stage run in parallel,</b> as many at once as there are slots. All do the same steps on different rows.</li>
+<li><b>Stages wait for the stages they read from.</b> Stage 2 starts after every stage 1 task has finished. Stages that do not depend on each other, such as the two sides of a join, can overlap.</li>
+<li><b>Jobs from one program usually run one after another,</b> because each action waits for its result.</li>
+<li>With adaptive execution, the 200 tasks would probably be merged into a few, and the Spark UI may show the stages as separate jobs.</li>
+<li>If a task fails, only that task is retried.</li>
+</ul>
 
 <h2 id="partitions">Three things called "partition"</h2>
 <p>The same word is used for three different things. Much confusion comes from mixing them.</p>
@@ -605,8 +644,7 @@ add           Toys 2 + 1 = 3                Books 1 + 2 = 3</pre>
 <ul>
 <li>A <dfn>narrow</dfn> operation makes each output partition from a fixed, small set of inputs: filter, select, withColumn, union, coalesce, and a broadcast join for its large side.</li>
 <li>A <dfn>wide</dfn> operation may need rows from every input partition: groupBy, distinct, a join of two large tables, windows with PARTITION BY, orderBy, repartition. Moving those rows is a <dfn>shuffle</dfn>.</li>
-<li>A <dfn>stage</dfn> is a run of operations with no shuffle inside. Each shuffle ends one.</li>
-<li>A <dfn>Spark job</dfn> is the stages run for an action. One action can create several jobs.</li>
+<li>So a stage (defined in "Who does what") is a run of narrow operations, and each wide one starts another.</li>
 <li><b>Exception:</b> if rows are already arranged by the key, the shuffle is skipped.</li>
 </ul>
 <h2 id="aggregation">What happens: an aggregation, then an action</h2>
@@ -1741,6 +1779,6 @@ FROM v FULL OUTER JOIN o ON v.product_id = o.product_id</pre>
 </main>
 </div>
 <script src="sim.js?v=6bd0a477"></script>
-<script src="app.js?v=c1152dff"></script>
+<script src="app.js?v=8fa46dcb"></script>
 </body>
 </html>
