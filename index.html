@@ -1,0 +1,1658 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Data Pipelines at Scale: An Interactive Introduction</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="shell">
+<nav id="nav" aria-label="Modules"></nav>
+<main id="main" tabindex="-1">
+
+<section class="mod" id="start" data-title="Start here" data-min="0">
+<h1>Data pipelines at scale: an interactive introduction</h1>
+<p class="lede">How distributed data systems work, why pipelines slow down or fail, and how to design them. Assumes you can write DataFrame code or SQL. No knowledge of the internals needed.</p>
+<h2>How to use it</h2>
+<ul>
+<li><b>Predict before you press.</b> Most labs ask for a guess first.</li>
+<li><b>Answer out loud before you reveal.</b> Each "Check yourself" answer ends with follow-ups that change the problem. Try those too.</li>
+<li><b>Read the modules in order</b> if you have time. Each one lists the terms it reuses, so you can also start anywhere.</li>
+</ul>
+<h2>The basic terms</h2>
+<div class="scroll"><table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td><dfn>Data pipeline</dfn></td><td>A set of steps that read data, change it and write it somewhere else, usually repeatedly</td></tr>
+<tr><td><dfn>Job</dfn></td><td>In general, one run of one step of a pipeline. Spark uses the word more narrowly (Module 3)</td></tr>
+<tr><td><dfn>Cluster</dfn></td><td>Several machines working together on the same data</td></tr>
+<tr><td><dfn>Core</dfn></td><td>The part of a processor that runs one task at a time</td></tr>
+<tr><td><dfn>Object storage</dfn></td><td>A service that stores files of any size and is read over the network</td></tr>
+<tr><td><dfn>Batch</dfn></td><td>Processing a finite set of data, such as one day, in one go</td></tr>
+<tr><td><dfn>Streaming</dfn></td><td>Processing records continuously as they arrive</td></tr>
+<tr><td><dfn>Throughput</dfn></td><td>Amount of data processed per second</td></tr>
+<tr><td><dfn>Latency</dfn></td><td>Time from a request, or an event, until its result is ready</td></tr>
+</table></div>
+<p>Sizes here use 1 GB = 1,024 MB, and round where precision does not matter.</p>
+<h2>The running example</h2>
+<p>An online shop, used in every module:</p>
+<div class="scroll"><table>
+<tr><th>Table</th><th>One row is</th><th>Rows</th><th>Compressed size</th></tr>
+<tr><td><code>clicks</code></td><td>One product page view</td><td>200 million per day</td><td>20 GB per day</td></tr>
+<tr><td><code>orders</code></td><td>One product in one order</td><td>2 million per day</td><td>200 MB per day</td></tr>
+<tr><td><code>products</code></td><td>One product</td><td>500,000</td><td>50 MB</td></tr>
+<tr><td><code>users</code></td><td>One customer</td><td>50 million</td><td>5 GB</td></tr>
+</table></div>
+<p>Columns of <code>clicks</code>: event_id, user_id, product_id, event_time, event_date, device, source, session_id.</p>
+<h2>Which engine?</h2>
+<ul>
+<li>The ideas apply to any distributed engine. Where a concrete example helps, the course uses Spark, with a table showing how the same idea appears elsewhere.</li>
+<li>Default values are those of Spark 3.5. They change between versions, so learn the reason for a setting rather than its number.</li>
+<li>Module 9 has timed design cases. Leave them until you have read the rest.</li>
+</ul>
+<h2>What it covers</h2>
+<div class="scroll"><table>
+<tr><th>Module</th><th>Question it answers</th><th></th></tr>
+<tr><td>1. Thinking in volumes</td><td>How big is this problem?</td><td><a href="#volumes">Open</a></td></tr>
+<tr><td>2. Storage and layout</td><td>Why does one query read 2 GB and another 2 TB?</td><td><a href="#storage">Open</a></td></tr>
+<tr><td>3. How a distributed job runs</td><td>What happens after you call an action?</td><td><a href="#jobs">Open</a></td></tr>
+<tr><td>4. Shuffles, joins and skew</td><td>Why is the last task still running?</td><td><a href="#shuffles">Open</a></td></tr>
+<tr><td>5. Diagnosing jobs</td><td>What do you check first?</td><td><a href="#diagnosis">Open</a></td></tr>
+<tr><td>6. Pipelines you can trust</td><td>What if it fails halfway, or runs twice?</td><td><a href="#trust">Open</a></td></tr>
+<tr><td>7. Streaming</td><td>When is batch too slow?</td><td><a href="#streaming">Open</a></td></tr>
+<tr><td>8. Data for machine learning</td><td>Is this training set correct?</td><td><a href="#mldata">Open</a></td></tr>
+<tr><td>9. Designing a whole system</td><td>How do you get from a vague brief to a design you can defend?</td><td><a href="#design">Open</a></td></tr>
+</table></div>
+</section>
+
+<section class="mod" id="volumes" data-title="Thinking in volumes" data-num="1" data-min="30">
+<h1>Thinking in volumes</h1>
+<p class="lede">A rough estimate, made in two minutes, rules out most bad designs. It does not need to be exact: within a factor of about three is enough.</p>
+<h2>Numbers to carry around</h2>
+<div class="scroll"><table>
+<tr><th>Quantity</th><th>Rough value</th></tr>
+<tr><td>Seconds in a day</td><td>86,400, or about 100,000</td></tr>
+<tr><td>1 million events per day</td><td>About 12 per second on average</td></tr>
+<tr><td>1 billion events per day</td><td>About 12,000 per second on average</td></tr>
+<tr><td>Peak compared with average</td><td>2 to 5 times, more for sudden events</td></tr>
+<tr><td>Whole number or decimal in memory</td><td>4 or 8 bytes</td></tr>
+<tr><td>One raw event as text (JSON)</td><td>200 bytes to 2 KB</td></tr>
+<tr><td>Text events stored compressed in columns</td><td>5 to 10 times smaller</td></tr>
+<tr><td>Compressed columns decoded in memory</td><td>2 to 5 times larger</td></tr>
+</table></div>
+<div class="scroll"><table>
+<tr><th>Where the data is</th><th>Time to first byte</th><th>Throughput</th></tr>
+<tr><td>Memory</td><td>0.1 microseconds</td><td>Over 10 GB/s</td></tr>
+<tr><td>Local solid-state disk (SSD)</td><td>0.1 milliseconds</td><td>0.5 to 5 GB/s</td></tr>
+<tr><td>Another machine nearby</td><td>0.5 milliseconds</td><td>About 1.2 GB/s on a 10 Gbit/s network</td></tr>
+<tr><td>Object storage</td><td>10 to 100 milliseconds</td><td>50 to 100 MB/s per stream; many streams at once</td></tr>
+<tr><td>Another continent</td><td>About 100 milliseconds</td><td>Depends on the link</td></tr>
+</table></div>
+<ul>
+<li>These are orders of magnitude, not promises. Real values depend on hardware and provider.</li>
+<li>Object storage has slow first bytes and high total throughput. So read <b>large pieces, many at once</b>. A million tiny reads are slow however much bandwidth there is.</li>
+<li>Network speeds are quoted in <em>bits</em>. Divide by 8 for bytes: 10 Gbit/s is 1.25 GB/s.</li>
+</ul>
+
+<h2>The estimate, in five steps</h2>
+<ol>
+<li><b>Rows:</b> people × actions per person per day.</li>
+<li><b>Rate:</b> rows ÷ 86,400, then multiply for the peak.</li>
+<li><b>Bytes:</b> rows × bytes per row, raw and compressed.</li>
+<li><b>Storage:</b> compressed bytes per day × days kept × copies you make.</li>
+<li><b>Work:</b> bytes ÷ throughput of one slot = slot-seconds. Divide by the time allowed to get slots.</li>
+</ol>
+<p>A <dfn>slot</dfn> here is one core doing one task. <dfn>Retention</dfn> is how long data is kept.</p>
+<h3>By hand: the shop's clicks</h3>
+<ul>
+<li><b>Rows:</b> 10 million visitors a day × 20 views = <b>200 million</b>.</li>
+<li><b>Rate:</b> 200M / 86,400 ≈ <b>2,300 per second</b>. At 3 times, the peak is about 7,000.</li>
+<li><b>Bytes:</b> at 500 bytes each, 100 GB raw per day. Compressed 5:1, <b>20 GB</b>. At peak 7,000 × 500 bytes = 3.5 MB/s, which is small.</li>
+<li><b>Storage:</b> 20 GB × 365 ≈ <b>7.3 TB</b> a year.</li>
+<li><b>Work:</b> at 50 MB/s per slot, 20 GB is about 400 slot-seconds. One 16-core machine would need about 25 seconds for a simple scan.</li>
+</ul>
+<p class="key"><b>Conclusion:</b> one day needs no cluster. A year in one query is 365 × 400 = 146,000 slot-seconds, about 41 hours on one slot or 12 minutes on 200. The size of the <em>question</em> matters, not just the size of the table.</p>
+<h3>By hand: three machine learning sizes</h3>
+<ul>
+<li><b>Training table:</b> 100 million examples × 200 features × 4 bytes = <b>80 GB</b> uncompressed.</li>
+<li><b>Features served online:</b> 50 million users × 200 features × 4 bytes = <b>40 GB</b>, before keys, indexes and copies. It may fit in memory on a few machines.</li>
+<li><b>Embeddings</b> (lists of numbers representing items): 500,000 products × 256 numbers × 4 bytes = <b>512 MB</b>. It fits on one machine.</li>
+<li><b>Nightly scoring:</b> 50 million users × 500 candidate products = <b>25 billion scores</b>. At 1 million per second per machine, that is 25,000 seconds: 7 hours on one machine, or 21 minutes on 20.</li>
+</ul>
+<h2>Lab: size a pipeline</h2>
+<p class="predict"><b>Predict:</b> which one slider changes the number of slots needed most? Which changes only storage?</p>
+<div class="lab" id="lab-volume"></div>
+
+<h2>One machine or many?</h2>
+<ul>
+<li><dfn>Scaling up</dfn> means a larger machine. It is simple, with no network between steps, but it has a limit and is a single point of failure.</li>
+<li><dfn>Scaling out</dfn> means more machines. It goes further, but adds shuffles, partial failures and coordination.</li>
+<li>If the data read is under about 100 GB, try one machine with a columnar engine first.</li>
+<li>Many machines suit large scans, large joins, tight deadlines, or data that will grow a lot.</li>
+</ul>
+<h3>Why doubling machines does not halve the time</h3>
+<p><dfn>Amdahl's law</dfn>: if a fraction q of the work cannot be split, N slots give at most this speed-up:</p>
+<div class="eq">speed-up = 1 / ( q + (1 − q) / N )</div>
+<ul>
+<li>With q = 0.05 and N = 40: 1 / (0.05 + 0.95 / 40) = <b>13.6 times</b>, not 40.</li>
+<li>With unlimited slots: 1 / 0.05 = <b>20 times</b>.</li>
+<li>Skew has the same effect. One task holding 5% of the work is work that cannot be split.</li>
+</ul>
+
+<h2>Cost</h2>
+<ul>
+<li><b>Compute</b> is usually paid by machine-time. 200 slots for 12 minutes is 40 slot-hours. At an illustrative $0.05 each, that is $2 a run, or about $730 a year if daily.</li>
+<li><b>Storage</b> is paid per GB per month. 7.3 TB at an illustrative $0.02 per GB is about $150 a month.</li>
+<li><b>Reading</b> may be paid per byte scanned. Layout then changes the bill directly (Module 2).</li>
+<li><b>Moving data</b> between regions or out of a provider is often charged.</li>
+<li><b>People</b> often cost more than all of these. A simple pipeline that wastes $1,000 a year may be the right choice.</li>
+</ul>
+<p>Half the slots for twice the time costs about the same. Idle slots are what make a cluster expensive.</p>
+
+<h2>Common mistakes</h2>
+<ul>
+<li>Sizing for the average rather than the peak, or leaving no room to catch up after an outage.</li>
+<li>Confusing compressed size with size in memory.</li>
+<li>Forgetting copies: raw, cleaned, aggregated, backups.</li>
+<li>Assuming growth is even. Data may double while one key grows ten times.</li>
+<li>Giving false precision. Say "about 2,000 a second, so thousands, not millions".</li>
+</ul>
+<h2>Check yourself</h2>
+<details class="q"><summary>An app has 30 million daily users making 100 events each. How big is the problem?</summary>
+<ul><li>3 billion events a day, or about 35,000 per second. Peak perhaps 100,000.</li><li>At 1 KB raw: 3 TB a day. At 8:1, about 375 GB, or 137 TB a year.</li><li>At 100,000 × 1 KB = 100 MB/s peak. Collecting it needs a partitioned log (Module 7), but not an extreme one.</li><li>A daily scan at 50 MB/s is 7,700 slot-seconds: about 13 minutes on 10 slots, before shuffles.</li></ul>
+<div class="then"><b>And if it must be ready in 5 minutes?</b> At least 26 slots for the scan alone. Allow several times more for joins, skew and retries.<br><b>And if only 1% of users matter?</b> Filter early, or write them to a separate table.</div></details>
+<details class="q"><summary>A 3-hour job must finish in 1 hour. Someone suggests three times the machines. What do you ask?</summary>
+<ul><li>How much of it can be split? Is there one long task, a driver step or a wait for upstream data?</li><li>Were the existing slots busy?</li><li>Is the work needed? Check for rereading, unused columns, and full recomputation where incremental would do.</li></ul>
+<div class="then"><b>And if 30 minutes of it cannot be split?</b> The rest is 150 minutes of divisible work, which must shrink to 30: five times the slots, in the best case.</div></details>
+<details class="q"><summary>When is precision in an estimate worth the time?</summary><p>When two designs lie on opposite sides of a limit, such as fitting in memory or not, or when committing to a budget. Otherwise the order of magnitude is enough.</p>
+<div class="then"><b>And if you do not know an input?</b> State a range, work out the answer at both ends, and say whether the decision changes.</div></details>
+</section>
+
+<section class="mod" id="storage" data-title="Storage and layout" data-num="2" data-min="40">
+<h1>Storage and layout</h1>
+<p class="lede">The cheapest byte is the one you never read. Layout decides how many bytes a query can skip.</p>
+<h2>Rows or columns</h2>
+<ul>
+<li>A <dfn>row format</dfn> keeps each row's values together. Good for writing, and for reading whole rows.</li>
+<li>A <dfn>columnar format</dfn> keeps each column's values together. Good for reading a few columns of many rows. Similar values sit together, so they compress well.</li>
+</ul>
+<div class="scroll"><table>
+<tr><th>Format</th><th>Layout</th><th>Schema</th><th>Use</th></tr>
+<tr><td>CSV, JSON</td><td>Rows, text</td><td>None enforced</td><td>Exchange with other systems; people can read it</td></tr>
+<tr><td>Avro, Protocol Buffers</td><td>Rows, binary</td><td>Explicit</td><td>Messages and events</td></tr>
+<tr><td>Parquet, ORC</td><td>Columns, binary</td><td>Stored in the file</td><td>Analysis and training data</td></tr>
+</table></div>
+<p class="key">Systems that handle individual records, such as taking an order, are called <dfn>OLTP</dfn> (online transaction processing) and favour rows. Systems that summarise many records are called <dfn>OLAP</dfn> (online analytical processing) and favour columns.</p>
+
+<h2>Inside a Parquet file</h2>
+<ol>
+<li>Rows are cut into <dfn>row groups</dfn>, often 128 MB or more.</li>
+<li>In each row group, each column is stored as one <dfn>column chunk</dfn>.</li>
+<li>Each chunk is made of <dfn>pages</dfn>, often 1 MB, which are encoded and compressed.</li>
+<li>A <dfn>footer</dfn> at the end holds the schema, where each chunk is, and its minimum, maximum and null count.</li>
+</ol>
+<p>A reader fetches the footer first, then only the chunks it needs.</p>
+<div class="scroll"><table>
+<tr><th>Encoding</th><th>How it works</th><th>Works well on</th></tr>
+<tr><td><dfn>Dictionary</dfn></td><td>List distinct values once, then store small numbers pointing to them</td><td>Few distinct values: device, category</td></tr>
+<tr><td><dfn>Run-length</dfn></td><td>Store a value and how often it repeats</td><td>Sorted or repetitive columns</td></tr>
+<tr><td><dfn>Delta</dfn></td><td>Store differences between neighbours</td><td>Times, increasing numbers</td></tr>
+</table></div>
+<ul>
+<li>After encoding, pages are compressed. <b>Snappy</b> and <b>LZ4</b> are fast; <b>gzip</b> is smaller and slower; <b>zstd</b> is a good balance.</li>
+<li>Because pages are compressed separately, a compressed Parquet file can still be split between tasks.</li>
+</ul>
+<h3>By hand: one column of clicks</h3>
+<ul>
+<li>device has 4 values. As 6-byte text, 200 million rows is 1.2 GB.</li>
+<li>With a dictionary, 4 values need 2 bits: 200M × 2 / 8 = <b>50 MB</b>, 24 times smaller.</li>
+<li>If rows were sorted by device, run-length encoding would shrink it to almost nothing. But sorting by device helps no other column and few queries.</li>
+</ul>
+
+<h2>Three ways to skip data</h2>
+<div class="scroll"><table>
+<tr><th>Skip</th><th>Called</th><th>Needs</th></tr>
+<tr><td>Whole folders</td><td>Partition pruning</td><td>A filter on the partition column</td></tr>
+<tr><td>Whole files, row groups or pages</td><td>Min/max skipping, part of predicate pushdown</td><td>Similar values stored together</td></tr>
+<tr><td>Whole columns</td><td>Column pruning</td><td>A columnar format; not using <code>select *</code></td></tr>
+</table></div>
+<ul>
+<li>Min/max skipping is useless on randomly ordered values. If every row group holds user_ids from 1 to 50 million, none can be ruled out.</li>
+<li>A <dfn>Bloom filter</dfn> is a small summary that can say "definitely not here" for one value. It helps look-ups of rare values in unsorted data.</li>
+<li>Filters that wrap a column in a function, such as <code>lower(device) = 'mobile'</code>, often prevent skipping. Filter on the stored column if possible.</li>
+</ul>
+
+<h2>Partitioning files</h2>
+<p><dfn>File partitioning</dfn> gives each value of a column its own folder: <code>clicks/event_date=2026-03-01/</code>.</p>
+<ul>
+<li>Choose a column that <b>most queries filter on</b>, with <b>few values</b> and <b>plenty of data in each</b>. Aim for at least about 1 GB per partition. Date is the usual choice.</li>
+<li>It is also a unit of work: one day can be rebuilt without touching the others (Module 6).</li>
+<li>Choose the date deliberately. <dfn>Event time</dfn> is when it happened; <dfn>ingestion time</dfn> is when it arrived. Queries usually want the first; safe incremental loading often wants the second.</li>
+</ul>
+<h3>By hand: partitioning by the wrong thing</h3>
+<ul>
+<li>One day of clicks is 20 GB. Partitioned also by product_id, that is 500,000 folders of about <b>42 KB</b>.</li>
+<li>If 160 tasks each hold most products, each writes its own file per product: up to about <b>73 million</b> files.</li>
+<li>Each file costs a listing entry, an open, a footer read and a closing step. Reading them takes longer than reading the data.</li>
+</ul>
+<h2>The small-files problem</h2>
+<ul>
+<li><b>Causes:</b> too many partitions, frequent small writes such as streaming, too many tasks at write time.</li>
+<li><b>Effects:</b> slow listing and planning, heavy driver memory use, weak compression, many requests.</li>
+<li><b>Fixes:</b> arrange rows by the partition column before writing; write less often; run <dfn>compaction</dfn>, which rewrites small files as larger ones; partition more coarsely.</li>
+<li>A common target is 128 MB to 1 GB per file.</li>
+</ul>
+<p>Files that are too large also cause trouble: fewer splits, coarser skipping, and more to rewrite for a small change.</p>
+<h2>Clustering</h2>
+<p><dfn>Clustering</dfn> stores rows with similar values near each other <em>inside</em> partitions, usually by sorting. It suits columns with many values, such as user_id.</p>
+<ul>
+<li>Sorted by user_id, one day's 160 files each hold a narrow range of users. A query for one user can skip about 159.</li>
+<li>Sorting by two columns in order helps mainly the first. <dfn>Z-ordering</dfn> interleaves several columns, so each helps partly.</li>
+<li>Hash <dfn>bucketing</dfn> assigns rows to a fixed number of files by key. It helps joins and look-ups by that key.</li>
+<li>It costs a sort at write time, and wears off as new data arrives unless maintained.</li>
+</ul>
+<h2>Lab: change the layout</h2>
+<ul>
+<li>One year of clicks: 7.3 TB as Parquet, 160 files per day by default. As compressed JSON it is 15 TB.</li>
+<li>The model assumes 8 columns of equal size, 100 slots at 50 MB/s, and 0.05 s of overhead per file. Clustering is within each day.</li>
+</ul>
+<p class="predict"><b>Predict:</b> which layout makes "one user, whole year" cheap? Does it help "one day, two columns"?</p>
+<div class="lab" id="lab-layout"></div>
+<p>No layout is best for every query. List the most frequent and expensive queries first, then choose.</p>
+
+<h2>Table formats</h2>
+<p>A folder of files has no safe way to change several files at once. A reader may see half an update. A <dfn>table format</dfn> such as Delta Lake, Iceberg or Hudi adds metadata listing exactly which files make up the table.</p>
+<ul>
+<li><b>Snapshot:</b> one version of that list. Readers use one snapshot throughout, so they never see half a write.</li>
+<li><b>Atomic commit:</b> a writer adds files, then switches to a new snapshot in one step. <dfn>Atomic</dfn> means all or nothing.</li>
+<li><b>Time travel:</b> old snapshots remain readable until removed. Useful for reproducing a training set, or undoing a bad write.</li>
+<li><b>Merge, update and delete:</b> change individual rows.</li>
+<li><b>File statistics in metadata:</b> skip files without listing folders or opening footers.</li>
+</ul>
+<div class="scroll"><table>
+<tr><th>Way to change rows</th><th>Write</th><th>Read</th><th>Suits</th></tr>
+<tr><td><dfn>Copy-on-write</dfn>: rewrite affected files</td><td>Slow</td><td>Fast</td><td>Occasional changes, many reads</td></tr>
+<tr><td><dfn>Merge-on-read</dfn>: record changes separately, combine when reading</td><td>Fast</td><td>Slower until compacted</td><td>Frequent small changes</td></tr>
+</table></div>
+<ul>
+<li>Two writers changing the same files conflict: one must retry. Give each writer its own partition where possible.</li>
+<li>They need upkeep: compaction, removing old snapshots, removing unused files. Old snapshots also keep deleted personal data, so retention must match privacy rules.</li>
+</ul>
+
+<h2>Changing the schema</h2>
+<p>A <dfn>schema</dfn> is the list of columns and their types.</p>
+<div class="scroll"><table>
+<tr><th>Change</th><th>Usually safe?</th></tr>
+<tr><td>Add an optional column</td><td>Yes</td></tr>
+<tr><td>Widen a type, such as 32-bit to 64-bit integer</td><td>Often</td></tr>
+<tr><td>Rename a column</td><td>Only if the format tracks columns by identity rather than name</td></tr>
+<tr><td>Remove a column</td><td>Only when nobody reads it</td></tr>
+<tr><td>Change meaning, such as pounds to pence</td><td>No. It breaks results without an error. Use a new column</td></tr>
+</table></div>
+<ul>
+<li><dfn>Backward compatible:</dfn> new readers can read old data. <dfn>Forward compatible:</dfn> old readers can read new data. Events usually need both, because producers and consumers are not updated together.</li>
+<li>A <dfn>schema registry</dfn> stores versions and rejects incompatible changes before they are sent.</li>
+</ul>
+
+<h2>Which kind of store?</h2>
+<div class="scroll"><table>
+<tr><th>Store</th><th>Good at</th><th>Poor at</th></tr>
+<tr><td>Relational database</td><td>Transactions, small look-ups</td><td>Scanning years of events</td></tr>
+<tr><td>Key-value store</td><td>Millisecond reads by key, at high rates</td><td>Questions that do not start from the key</td></tr>
+<tr><td>Data lake: files on object storage</td><td>Cheap, any data, any engine</td><td>Low-latency look-ups; management without a table format</td></tr>
+<tr><td>Data warehouse</td><td>Fast SQL, governance</td><td>Very low latency; cost if queries scan a lot</td></tr>
+<tr><td>Lakehouse: table format on a lake</td><td>Warehouse features on open files</td><td>Needs upkeep</td></tr>
+<tr><td>Log</td><td>Ordered events, replay (Module 7)</td><td>Queries by arbitrary field</td></tr>
+<tr><td>Vector index</td><td>Finding similar embeddings</td><td>Exact aggregation</td></tr>
+</table></div>
+<p>One dataset often lives in several. Name one as the source of truth, so the others can be rebuilt from it.</p>
+<h3>Raw, cleaned, served</h3>
+<ul>
+<li><b>Raw:</b> as received, append only. It lets you rebuild after a bug.</li>
+<li><b>Cleaned:</b> typed, de-duplicated, one clear meaning per row.</li>
+<li><b>Served:</b> aggregated or joined for one use.</li>
+</ul>
+<h2>Check yourself</h2>
+<details class="q"><summary>Choose a layout for clicks. Analysts query by day; a support team looks up one user; a training job reads 90 days.</summary>
+<ul><li>Parquet with a table format, partitioned by event_date, clustered by user_id within each day.</li><li>Analysts and training prune by date and column. Support skips nearly all files per day.</li><li>If support needs answers in milliseconds, copy recent history to a key-value store keyed by user_id.</li><li>Files of 128 MB to 512 MB, with compaction if data arrives in small batches.</li></ul>
+<div class="then"><b>And if 90% of queries are by product?</b> Cluster by product_id, or maintain a second, aggregated table by product.<br><b>And if data arrives a week late?</b> Partition by event date still works, but each load touches several past days. Track them and compact them.</div></details>
+<details class="q"><summary>A query filters on user_id and still reads everything. Why might that be?</summary>
+<ul><li>user_id is not clustered, so every row group's range includes it.</li><li>The filter wraps the column in a function or a type conversion.</li><li>The filter is inside a UDF, or applied after a cache.</li><li>Statistics are missing, or the format has none.</li></ul>
+<div class="then"><b>And how would you prove it?</b> Look at pushed filters in the plan, and compare files and bytes read with the table's total.</div></details>
+<details class="q"><summary>Why is a table format safer than overwriting a folder?</summary>
+<ul><li>Overwriting deletes old files and then writes new ones, so a failure can leave nothing or half.</li><li>Readers may list files while they change.</li><li>A table format switches readers to a complete new snapshot in one commit, and keeps the old one for recovery.</li></ul>
+<div class="then"><b>And without one?</b> Write to a new versioned path, check it, then switch a pointer such as a view or a catalogue entry.</div></details>
+</section>
+
+<section class="mod" id="jobs" data-title="How a distributed job runs" data-num="3" data-min="60">
+<h1>How a distributed job runs</h1>
+<p class="lede">You write a few lines. The engine turns them into a plan, the plan into stages, and the stages into thousands of tasks.</p>
+<h2>Terms used here</h2>
+<div class="scroll"><table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td><dfn>Columnar file</dfn></td><td>A file that stores each column's values together, so a reader can skip whole columns. Parquet is the usual example</td></tr>
+<tr><td><dfn>Serialise</dfn></td><td>Turn objects in memory into bytes that can be written to disk or sent over the network</td></tr>
+<tr><td><dfn>Partition</dfn></td><td>A slice of the rows of a dataset. One partition is processed by one task. <em>File</em> partitions, such as one folder per date, are a different thing</td></tr>
+<tr><td><dfn>Spill</dfn></td><td>Write working data to local disk because it does not fit in memory</td></tr>
+</table></div>
+<h2>The example</h2>
+<p>Count one day's mobile page views per category:</p>
+<pre>clicks = spark.read.parquet("/shop/clicks").where("event_date = '2026-03-01'")
+products = spark.read.parquet("/shop/products")
+
+result = (clicks
+    .where("device = 'mobile'")
+    .join(products, "product_id")
+    .groupBy("category")
+    .count())
+
+result.write.mode("overwrite").parquet("/shop/mobile_views/2026-03-01")</pre>
+<p class="predict"><b>Predict:</b> which line starts the work on the cluster? How many times is data moved between machines?</p>
+
+<h2>Nothing happens until an action</h2>
+<ul>
+<li>A <dfn>transformation</dfn> describes a new dataset: <code>where</code>, <code>join</code>, <code>groupBy</code>, <code>select</code>. It does no work on the data.</li>
+<li>An <dfn>action</dfn> asks for a result: <code>write</code>, <code>count</code>, <code>collect</code>, <code>show</code>. It starts the work.</li>
+<li>Waiting like this is <dfn>lazy evaluation</dfn>. It lets the engine see the whole query before choosing how to run it.</li>
+<li>Reading a file's schema may still touch storage before any action.</li>
+</ul>
+<p class="key"><b>Consequence:</b> each action runs the plan again from its sources, unless something was cached. Calling <code>count()</code> to "check" a result and then <code>write()</code> can double the cost.</p>
+
+<h2>Who does what</h2>
+<figure class="fig" style="margin-left:0;margin-right:0"><svg viewBox="0 0 640 250" role="img" aria-label="The driver sends tasks to two executors. Executors read from object storage and exchange shuffle data with each other.">
+<g fill="none" stroke="var(--line)" stroke-width="1.5"><rect x="10" y="60" width="150" height="100" rx="4" stroke="var(--accent)"/><rect x="270" y="10" width="200" height="100" rx="4"/><rect x="270" y="140" width="200" height="100" rx="4"/><rect x="550" y="60" width="84" height="130" rx="4"/></g>
+<g fill="var(--soft)"><rect x="282" y="46" width="40" height="28"/><rect x="328" y="46" width="40" height="28"/><rect x="374" y="46" width="40" height="28"/><rect x="420" y="46" width="40" height="28"/><rect x="282" y="176" width="40" height="28"/><rect x="328" y="176" width="40" height="28"/><rect x="374" y="176" width="40" height="28"/><rect x="420" y="176" width="40" height="28"/></g>
+<g stroke="var(--muted)" stroke-width="1.5"><path d="M160 92L268 62M160 128L268 188M370 112V138M470 62L548 100M470 188L548 150" fill="none"/></g>
+<text x="85" y="84" text-anchor="middle" class="ink" font-weight="700">Driver</text><text x="85" y="106" text-anchor="middle">builds the plan</text><text x="85" y="124" text-anchor="middle">schedules tasks</text><text x="85" y="142" text-anchor="middle">collects results</text>
+<text x="370" y="34" text-anchor="middle" class="ink">Executor 1: four task slots</text><text x="370" y="97" text-anchor="middle">memory + local disk</text>
+<text x="370" y="164" text-anchor="middle" class="ink">Executor 2: four task slots</text><text x="370" y="227" text-anchor="middle">memory + local disk</text>
+<text x="380" y="129">shuffle</text><text x="206" y="62" text-anchor="middle">tasks</text><text x="592" y="118" text-anchor="middle" class="ink">Object</text><text x="592" y="136" text-anchor="middle" class="ink">storage</text>
+</svg><figcaption>The driver coordinates. Executors do the work on the data.</figcaption></figure>
+<ul>
+<li>The <dfn>driver</dfn> is one process. It runs your program, builds the plan, sends out tasks and tracks them.</li>
+<li>An <dfn>executor</dfn> is a worker process with memory and several <dfn>task slots</dfn>, normally one per core.</li>
+<li>A <dfn>task</dfn> is one stage's work on one partition. A slot runs one task at a time.</li>
+<li>The <dfn>cluster manager</dfn> supplies the machines. It may add or remove executors during a run.</li>
+</ul>
+<p>So for one stage, the number of partitions is the <em>most</em> tasks that can run at once, and the number of slots is the most that <em>do</em>.</p>
+
+<h2>From files to partitions</h2>
+<ul>
+<li>Spark packs input files into partitions of up to 128 MB (<code>spark.sql.files.maxPartitionBytes</code>). Large files are split; small ones are combined.</li>
+<li>Parquet can only be split between its internal blocks, called <em>row groups</em>. A file with one huge row group is read by one task, however many partitions are planned.</li>
+<li>Files compressed as a whole with gzip, such as <code>.csv.gz</code>, cannot be split at all.</li>
+<li>The split uses file size, before skipping columns. A query that needs two columns of eight still gets about the same number of tasks, each doing less.</li>
+</ul>
+<h3>By hand: tasks and waves</h3>
+<ul>
+<li>One day of <code>clicks</code> is 20 GB = 20,480 MB. At 128 MB each that is <b>160 partitions</b>, so 160 tasks.</li>
+<li>10 executors × 4 cores = <b>40 slots</b>.</li>
+<li>160 / 40 = <b>4 waves</b>. At 20 seconds per task the stage takes about 80 seconds.</li>
+<li>With 400 slots it would take about 20 seconds, with 240 slots idle. Beyond 160 slots, more machines do nothing.</li>
+</ul>
+
+<h2>From code to a plan</h2>
+<ol>
+<li><b>Logical plan.</b> The operations you wrote, with column names and types checked.</li>
+<li><b>Optimised logical plan.</b> Rules rewrite it into an equivalent, cheaper form.</li>
+<li><b>Physical plan.</b> Algorithms are chosen, for example which kind of join.</li>
+<li><b>Generated code.</b> Neighbouring operators are compiled into one function, so a row passes through all of them in a single loop. This is <dfn>whole-stage code generation</dfn>.</li>
+<li><b>Adaptive changes.</b> While running, the engine may revise the remaining plan using the real sizes of finished stages (Module 4).</li>
+</ol>
+<div class="scroll"><table>
+<tr><th>Optimisation</th><th>What it does</th><th>In the example</th></tr>
+<tr><td><dfn>Partition pruning</dfn></td><td>Skips whole folders</td><td>Only 2026-03-01 is listed and read</td></tr>
+<tr><td><dfn>Column pruning</dfn></td><td>Skips unused columns</td><td>Reads product_id and device: 2 of 8 columns</td></tr>
+<tr><td><dfn>Predicate pushdown</dfn></td><td>Gives the filter to the file reader, which skips blocks whose minimum and maximum values rule them out</td><td>The device filter is pushed, but skips little if every block has some mobile rows</td></tr>
+<tr><td>Join choice</td><td>Picks an algorithm from estimated sizes</td><td><code>products</code> shrinks to two columns, small enough to copy to every executor</td></tr>
+</table></div>
+<p><code>result.explain()</code> shows the result. Simplified, and read from the bottom up:</p>
+<pre>HashAggregate(keys=[category], functions=[count(1)])            final count
++- Exchange hashpartitioning(category, 200)                     SHUFFLE
+   +- HashAggregate(keys=[category], functions=[partial_count]) count within each task
+      +- BroadcastHashJoin [product_id], Inner, BuildRight      no shuffle of clicks
+         :- Filter (device = mobile AND isnotnull(product_id))
+         :  +- FileScan parquet [product_id, device]
+         :       PartitionFilters: [event_date = 2026-03-01]
+         :       PushedFilters: [device = mobile, isnotnull(product_id)]
+         +- BroadcastExchange                                   copy products
+            +- FileScan parquet [product_id, category]</pre>
+<ul>
+<li><code>Exchange</code> means data is moved between executors. It is the first thing to look for.</li>
+<li><code>isnotnull(product_id)</code> was added by the optimiser: a null never matches in an inner join.</li>
+</ul>
+
+<h2>Narrow and wide: where stages end</h2>
+<ul>
+<li>A <dfn>narrow</dfn> operation makes each output partition from a fixed, small set of input partitions, usually one. No data crosses the network between tasks.</li>
+<li>A <dfn>wide</dfn> operation may need rows from every input partition. Rows must be moved so that related ones meet. That movement is a <dfn>shuffle</dfn>.</li>
+<li>A <dfn>stage</dfn> is a run of operations with no shuffle inside it. Each shuffle ends one stage and starts another.</li>
+<li>A <dfn>Spark job</dfn> is the stages run for one action. One action can create more than one job, for example to build a broadcast table. With adaptive execution, parts of a query also appear as separate jobs.</li>
+</ul>
+<div class="scroll"><table>
+<tr><th>Operation</th><th>Kind</th><th>Why</th></tr>
+<tr><td>filter, select, withColumn</td><td>Narrow</td><td>Each row is handled alone</td></tr>
+<tr><td>union</td><td>Narrow</td><td>Partitions are listed together</td></tr>
+<tr><td>coalesce (fewer partitions)</td><td>Narrow</td><td>Whole partitions are read together by one task</td></tr>
+<tr><td>Broadcast join</td><td>Narrow for the large side</td><td>The small table comes to the rows</td></tr>
+<tr><td>groupBy, distinct</td><td>Wide</td><td>Equal keys must meet</td></tr>
+<tr><td>Join of two large tables</td><td>Wide on both sides</td><td>Equal keys must meet</td></tr>
+<tr><td>Window with PARTITION BY</td><td>Wide</td><td>All rows of a key must meet, in order</td></tr>
+<tr><td>orderBy</td><td>Wide</td><td>Rows move to ordered ranges of values</td></tr>
+<tr><td>repartition</td><td>Wide</td><td>Moving rows is its purpose</td></tr>
+</table></div>
+<p><b>Exception:</b> if rows are already arranged by the needed key, the engine can skip the shuffle. A groupBy on user_id straight after a join on user_id needs no second move.</p>
+<h3>By hand: the example's stages</h3>
+<ul>
+<li><b>Broadcast:</b> read products, collect the two columns at the driver, copy to each executor.</li>
+<li><b>Stage A, 160 tasks:</b> scan, filter, join, partial count, write shuffle output. If half the views are mobile, 100 million rows enter the count. With 20 categories, each task emits at most 20 rows: <b>3,200 rows</b> in total are shuffled instead of 100 million.</li>
+<li><b>Stage B, planned as 200 tasks:</b> add the partial counts and write. 200 is the default shuffle partition count. With 3,200 tiny rows, adaptive execution merges these into one or a few.</li>
+</ul>
+<h2>Lab: from code to stages</h2>
+<p>Build a chain of steps and see where the stages fall. The lab follows your steps as written. A real optimiser may push filters earlier or drop a step that changes nothing.</p>
+<p class="predict"><b>Predict:</b> does the order of steps ever change the number of shuffles? Compare the presets "Window, repartition, count by user" and "Repartition, window, count by user".</p>
+<div class="lab" id="lab-stages"></div>
+
+<h2>Inside one task</h2>
+<ol>
+<li>The driver serialises the stage's code and sends it with a description of one partition: which byte ranges, or which shuffle blocks.</li>
+<li>The task reads its input, decompresses and decodes it.</li>
+<li>Rows or batches flow through the compiled operators. <b>Narrow steps do not wait for each other:</b> a row is filtered, joined and partly aggregated before later rows are read.</li>
+<li>Sorting and hashing hold data in memory, spilling to disk if necessary.</li>
+<li>The task writes shuffle files to local disk, or final output, and reports statistics to the driver.</li>
+</ol>
+<p>A step that must see all its input before producing output, such as a sort, is called <dfn>blocking</dfn>. Filters are not blocking.</p>
+
+<h2>Memory inside an executor</h2>
+<div class="scroll"><table>
+<tr><th>Region</th><th>Size</th><th>Used for</th></tr>
+<tr><td>Reserved</td><td>300 MB</td><td>The engine itself</td></tr>
+<tr><td>Unified memory</td><td>60% of the rest</td><td><dfn>Execution</dfn>: sorts, hash tables, shuffle buffers. <dfn>Storage</dfn>: cached data and broadcast tables. The two borrow from each other</td></tr>
+<tr><td>User memory</td><td>40% of the rest</td><td>Objects made by your own JVM code, and metadata</td></tr>
+<tr><td>Overhead</td><td>Outside the heap; by default 10% extra, at least 384 MB</td><td>Network buffers, native libraries and, unless configured separately, Python workers</td></tr>
+</table></div>
+<p>Here the <dfn>heap</dfn> is the memory managed by the Java virtual machine (JVM), the process Spark runs in.</p>
+<h3>By hand: memory per task</h3>
+<ul>
+<li>A 16 GB heap: (16,384 − 300) × 0.6 = <b>9,650 MB</b> of unified memory.</li>
+<li>With 4 tasks running, each can count on up to about 9,650 / 4 = <b>2,413 MB</b>, less anything taken by cached data.</li>
+<li>With 8 cores and the same heap it is only 1,206 MB. More cores per executor means less memory per task.</li>
+<li>Compressed data grows when decoded, often 2 to 5 times. A 1 GB compressed partition may need about 3 GB, so it would spill.</li>
+</ul>
+<ul>
+<li><b>Spilling is slow, not fatal.</b> Sorts and most aggregations can spill.</li>
+<li><b>Some structures must fit.</b> A broadcast table, the hash table of a shuffled hash join, a group gathered into one list or one very large row can cause an <dfn>out-of-memory error</dfn> (OOM).</li>
+<li><b>Killed by the cluster manager</b> is different from a Java OOM. The whole process used more than its container allows, often because of Python memory.</li>
+</ul>
+<h2>Lab: tasks on a cluster</h2>
+<ul>
+<li>One stage processes the chosen amount of data. Each row of the picture is a slot; each bar is a task. Orange bars spilled.</li>
+<li>The model: 50 MB/s per slot, data triples in memory, each task costs 0.05 s to set up, and the driver launches one task every 0.01 s. A spilling task takes up to twice as long. Task sizes vary by ±20%.</li>
+<li>The second chart repeats the stage with different partition counts.</li>
+</ul>
+<p class="predict"><b>Predict:</b> what happens with far too few partitions? With far too many? If one machine is slow, do more partitions help?</p>
+<div class="lab" id="lab-timeline"></div>
+<ul>
+<li><b>Too few:</b> slots stand idle, partitions spill, and one slow task holds up everything.</li>
+<li><b>Too many:</b> launching and set-up dominate, and output becomes many small files.</li>
+<li><b>In between:</b> a broad flat region. A common target is 100 to 200 MB per partition, then adjust.</li>
+<li><b>One slow machine:</b> smaller tasks help, because faster slots take more of them.</li>
+</ul>
+
+<h2>Caching</h2>
+<ul>
+<li><code>cache()</code> keeps computed partitions on executors, in memory and on disk for DataFrames. It is lazy: the next action fills it.</li>
+<li>It helps when the same <em>expensive</em> result is used by several actions. For one use, it only adds cost.</li>
+<li>It can hurt: it takes memory from execution, and the optimiser cannot push later filters through it into the file reader.</li>
+<li>Lost cached blocks are recomputed from the plan. For a long or iterative plan, write the result to durable storage (a <dfn>checkpoint</dfn>) so that the history can be dropped.</li>
+<li>Call <code>unpersist()</code> when finished.</li>
+</ul>
+
+<h2>What Python costs</h2>
+<ul>
+<li>DataFrame code in Python only <em>describes</em> the plan. The JVM does the work, so it normally runs about as fast as the same code in Scala or SQL.</li>
+<li>A Python <dfn>user-defined function</dfn> (UDF) does run in Python. Rows leave the JVM, are processed by a Python worker, and return.</li>
+</ul>
+<div class="scroll"><table>
+<tr><th>Choice</th><th>How rows travel</th><th>Cost</th></tr>
+<tr><td>Built-in functions</td><td>Stay in generated JVM code</td><td>Lowest</td></tr>
+<tr><td>Pandas UDF</td><td>In columnar batches, using Arrow</td><td>Moderate; uses Python memory for each batch</td></tr>
+<tr><td>Plain Python UDF</td><td>Traditionally serialised and handled row by row</td><td>Often the highest. Newer versions can use Arrow for transport</td></tr>
+<tr><td>applyInPandas per group</td><td>Each whole group becomes one pandas table</td><td>The largest group must fit in memory</td></tr>
+</table></div>
+<ul>
+<li>To the optimiser a UDF is a closed box: a filter written as a UDF cannot be pushed to the file reader.</li>
+<li>For a slow UDF: replace with built-ins; else use a pandas UDF; run it after filtering and de-duplication; load models once per worker rather than once per row.</li>
+</ul>
+
+<h2>What happens when something fails</h2>
+<ul>
+<li><b>A task fails:</b> it is tried again, usually elsewhere. After 4 failures of the same task, the job fails.</li>
+<li><b>An executor is lost:</b> its running tasks are retried. Shuffle files on its disk may be lost too, so the map tasks that made them are run again. You see a <em>fetch failure</em> and an earlier stage resubmitted.</li>
+<li><b>The driver is lost:</b> normally the whole application ends. It is a single point of failure.</li>
+<li><b>A task is merely slow:</b> <dfn>speculative execution</dfn>, if enabled, starts a second copy and keeps the first to finish. It helps with bad machines, not with skewed data.</li>
+</ul>
+<p>Recovery works because the engine remembers the <dfn>lineage</dfn>: the steps that produced each partition. It can recompute just the lost ones.</p>
+<h3>By hand: why retries matter</h3>
+<ul>
+<li>10,000 tasks, each attempt failing independently with probability 0.001. About <b>10</b> first attempts fail.</li>
+<li>With no retries, the chance that all succeed is 0.999<sup>10,000</sup> ≈ <b>0.00005</b>.</li>
+<li>With 4 attempts, one task fails completely with probability 10<sup>−12</sup>, so the job fails with probability of about 10<sup>−8</sup>.</li>
+<li>Real failures are not independent. Bad data fails all 4 times; retrying only helps with temporary faults.</li>
+</ul>
+<p class="key"><b>Consequence:</b> a task may run more than once. Code that calls an API or inserts into a database may repeat the effect, and code using random numbers or the current time may give different results on a retry. Module 6 makes writes safe to repeat.</p>
+
+<h2>How the driver gets into trouble</h2>
+<ul>
+<li><code>collect()</code> and <code>toPandas()</code> bring all rows to one process. 100 million rows at 100 bytes is about 10 GB before overhead.</li>
+<li>Broadcast tables pass through the driver.</li>
+<li>Hundreds of thousands of tasks or files means a great deal of bookkeeping.</li>
+<li>Pandas code on a collected table is one machine's work. Adding executors does not speed it up.</li>
+</ul>
+
+<h2>The same ideas elsewhere</h2>
+<div class="scroll"><table>
+<tr><th>Idea</th><th>Spark</th><th>Beam / Dataflow</th><th>Flink</th><th>Serverless SQL warehouse</th></tr>
+<tr><td>Unit of parallelism</td><td>Partition, task</td><td>Bundle of elements; work items</td><td>Parallel subtask</td><td>Units of compute, often called slots</td></tr>
+<tr><td>Wide operation</td><td>Exchange</td><td>GroupByKey</td><td>keyBy or rebalance</td><td>Repartition between query stages</td></tr>
+<tr><td>Merging steps without a move</td><td>Stage, code generation</td><td>Fusion</td><td>Operator chaining</td><td>Steps within one query stage</td></tr>
+<tr><td>Changing plan while running</td><td>Adaptive execution</td><td>Autoscaling, work rebalancing</td><td>Adaptive schedulers</td><td>Dynamic repartitioning, managed for you</td></tr>
+<tr><td>You mainly control</td><td>Partitions, memory, join choice</td><td>Keys, windows, worker limits</td><td>Parallelism, state, checkpoints</td><td>Table layout, query shape, quota</td></tr>
+</table></div>
+<p>These are approximate matches. Flink, for example, keeps its tasks running permanently in streaming mode.</p>
+
+<h2>Check yourself</h2>
+<details class="q"><summary>Explain, in about a minute, what happens when you call write on a DataFrame.</summary>
+<ul><li>The driver turns the described operations into an optimised physical plan, pruning files and columns and choosing join algorithms.</li><li>It cuts the plan into stages wherever data must be moved by key.</li><li>Each stage becomes one task per partition. Executors run as many at once as they have slots.</li><li>Tasks read, run the narrow steps as one pipeline, then write shuffle files for the next stage to fetch, or final output.</li><li>Statistics from finished stages can change the rest of the plan. Failed tasks are recomputed from lineage.</li></ul>
+<div class="then"><b>And if the data is 100 times bigger?</b> The plan's shape may change: a broadcast may no longer fit. Partition counts must rise with the data, and driver bookkeeping becomes a concern.<br><b>And if the job dies while writing?</b> It depends on whether the output is published in one step (Module 6).</div></details>
+<details class="q"><summary>A stage has 50 tasks and you have 200 slots. It is slow. What would doubling the cluster do?</summary><p>Nothing for this stage: 150 slots are already idle. Raise the number of partitions, or find out why only 50 exist. The input may be files that cannot be split, or there may be an earlier <code>coalesce(50)</code>.</p>
+<div class="then"><b>And if 49 tasks finish in a minute and one takes an hour?</b> That is skew or a bad machine. Compare the task's input size with the median (Module 4).</div></details>
+<details class="q"><summary>A 500 GB input is filtered to 0.1% of rows, then written. Why are there 4,000 tiny files, and what would you do?</summary>
+<ul><li>500 GB / 128 MB = 4,000 input partitions. A filter is narrow, so there are still 4,000, each writing a file of at most about 0.13 MB.</li><li><code>coalesce(4)</code> is narrow, so it would also squeeze the <em>scan</em> into 4 tasks. <code>repartition(4)</code> adds a shuffle, but of only 0.5 GB, and keeps the scan parallel.</li></ul>
+<div class="then"><b>And if the filter is on a column the table is laid out by?</b> Files are skipped before the scan, so there would be far fewer tasks to begin with.</div></details>
+<details class="q"><summary>Your job ran out of memory. What do you ask first?</summary>
+<ul><li><b>Where?</b> Driver, executor JVM heap, or a container killed for exceeding its limit.</li><li><b>Driver:</b> look for collect, toPandas, large broadcasts, very many tasks.</li><li><b>Executor heap:</b> look for a skewed partition, too many cores per heap, collect_list, broadcast.</li><li><b>Container killed:</b> look at Python memory and overhead.</li><li><b>One task or all of them?</b> One suggests skew. All suggests partitions that are too large.</li></ul>
+<div class="then"><b>And if someone simply doubles the memory and it works?</b> Ask what happens when the data next doubles. It may be right as a quick fix, but the cause remains.</div></details>
+<details class="q"><summary>Why might adding cache() make a job slower?</summary><p>It is used only once; it takes memory from sorts and hash tables; writing it costs time; and filters applied later cannot reach the file reader.</p>
+<div class="then"><b>And if it is used by five actions?</b> Compare the cost of computing it once and storing it with five recomputations. If the job is long, a durable table may be better than a cache.</div></details>
+</section>
+
+<section class="mod" id="shuffles" data-title="Shuffles, joins and skew" data-num="4" data-min="60">
+<h1>Shuffles, joins and skew</h1>
+<p class="lede">Moving data is usually the most expensive thing a distributed job does. Moving it unevenly is the most common reason the last task never seems to finish.</p>
+<h2>Terms reused from Module 3</h2>
+<div class="scroll"><table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Partition</td><td>A slice of rows, processed by one task</td></tr>
+<tr><td>Slot</td><td>A place on an executor that runs one task at a time</td></tr>
+<tr><td>Stage</td><td>A run of operations with no shuffle inside</td></tr>
+<tr><td>Narrow / wide</td><td>Without / with moving rows between partitions by key or order</td></tr>
+<tr><td>Spill</td><td>Write working data to disk because memory is full</td></tr>
+<tr><td>Partial count</td><td>A count within one task, before the shuffle</td></tr>
+</table></div>
+
+<h2>What a shuffle does</h2>
+<p>A <dfn>key</dfn> is the value that decides which rows belong together. With P output partitions, hash partitioning sends a row to:</p>
+<div class="eq">partition = hash(key) mod P</div>
+<p>Every row with the same key lands in the same partition, whichever task produced it. Different keys may share a partition.</p>
+<figure class="fig" style="margin-left:0;margin-right:0"><svg viewBox="0 0 640 220" role="img" aria-label="Three map tasks each write one file with three sections. Each of three reduce tasks fetches its section from every map file.">
+<g stroke="var(--line)" stroke-width="1.2"><path d="M232 36L448 36M232 56L448 104M232 76L448 172M232 96L448 48M232 116L448 116M232 136L448 184M232 156L448 60M232 176L448 128M232 196L448 196"/></g>
+<g fill="none" stroke="var(--muted)"><rect x="20" y="26" width="110" height="60"/><rect x="20" y="86" width="110" height="60"/><rect x="20" y="146" width="110" height="60"/><rect x="450" y="26" width="150" height="44"/><rect x="450" y="94" width="150" height="44"/><rect x="450" y="162" width="150" height="44"/></g>
+<g fill="var(--s1)"><rect x="170" y="28" width="60" height="16"/><rect x="170" y="88" width="60" height="16"/><rect x="170" y="148" width="60" height="16"/></g><g fill="var(--s2)"><rect x="170" y="48" width="60" height="16"/><rect x="170" y="108" width="60" height="16"/><rect x="170" y="168" width="60" height="16"/></g><g fill="var(--s3)"><rect x="170" y="68" width="60" height="16"/><rect x="170" y="128" width="60" height="16"/><rect x="170" y="188" width="60" height="16"/></g>
+<text x="75" y="60" text-anchor="middle" class="ink">Map task 1</text><text x="75" y="120" text-anchor="middle" class="ink">Map task 2</text><text x="75" y="180" text-anchor="middle" class="ink">Map task 3</text><text x="525" y="52" text-anchor="middle" class="ink">Reduce task 1</text><text x="525" y="120" text-anchor="middle" class="ink">Reduce task 2</text><text x="525" y="188" text-anchor="middle" class="ink">Reduce task 3</text><text x="200" y="16" text-anchor="middle">shuffle files</text><text x="340" y="16" text-anchor="middle">fetch</text>
+</svg><figcaption>Each map task writes one sorted file. Each reduce task fetches its own section from all of them.</figcaption></figure>
+<ol>
+<li><b>Map side.</b> Each task in the earlier stage works out the target partition of each row, arranges rows by target, spills if needed, and writes one data file plus an index to local disk.</li>
+<li><b>Fetch.</b> Each task in the next stage asks every executor for its sections. Sections on the same machine need no network.</li>
+<li><b>Reduce side.</b> The task combines what it fetched: adding counts, building a hash table, or sorting.</li>
+</ol>
+<ul>
+<li>"Map" and "reduce" name the writing and reading sides. They are not the Python functions.</li>
+<li>The cost has four parts: CPU to serialise and compress, disk writes, network, and work on the reading side.</li>
+<li>Normally the next stage's tasks start only when all map tasks have finished, so a shuffle is also a <em>barrier</em>: the slowest task holds up everyone.</li>
+<li>Shuffle files stay on executor disks. Removing an executor can lose them, unless a separate shuffle service keeps them.</li>
+</ul>
+<h3>By hand: why the number of pieces grows quickly</h3>
+<ul>
+<li>160 map tasks × 200 reduce tasks = <b>32,000</b> sections. For 5 GB that is 0.16 MB each.</li>
+<li>Ten times the data, with both counts scaled by ten: 1,600 × 2,000 = <b>3.2 million</b> sections of 0.016 MB (16 KB).</li>
+<li>Data grew 10×, sections grew 100×. Very small reads make disks and networks inefficient.</li>
+</ul>
+
+<h2>Shuffle less</h2>
+<div class="scroll"><table>
+<tr><th>Method</th><th>Why it works</th></tr>
+<tr><td>Filter and select before the wide step</td><td>Fewer rows and narrower rows move. The optimiser does much of this, but not through UDFs or caches</td></tr>
+<tr><td>Aggregate before joining</td><td>The join handles one row per key instead of many</td></tr>
+<tr><td>Broadcast the small side</td><td>The large side does not move</td></tr>
+<tr><td>Use the same key in successive steps</td><td>One arrangement serves a join, a groupBy and a window</td></tr>
+<tr><td>Store data already arranged by key (<dfn>bucketing</dfn>)</td><td>Pays for the shuffle once at write time, if both tables use compatible buckets</td></tr>
+<tr><td>Use an approximate answer</td><td>A small summary moves instead of the data</td></tr>
+</table></div>
+
+<h2>Partial aggregation</h2>
+<p><dfn>Partial aggregation</dfn> combines rows inside each map task first. It works if partial answers can be combined.</p>
+<div class="scroll"><table>
+<tr><th>Aggregate</th><th>Send from each task</th><th>Combine by</th></tr>
+<tr><td>count, sum</td><td>One number per key</td><td>Adding</td></tr>
+<tr><td>min, max</td><td>One number per key</td><td>Taking the min or max</td></tr>
+<tr><td>average</td><td>Sum and count per key</td><td>Adding both, then dividing</td></tr>
+<tr><td>approximate distinct count</td><td>A fixed-size sketch per key</td><td>Merging sketches</td></tr>
+<tr><td>exact distinct count</td><td>The distinct values</td><td>De-duplicating, then counting</td></tr>
+<tr><td>exact median</td><td>All the values, or value frequencies</td><td>No small combination exists</td></tr>
+</table></div>
+<p>A <dfn>sketch</dfn> is a small summary that gives an approximate answer. HyperLogLog estimates distinct counts to within a few percent using a few kilobytes, and two sketches can be merged into one.</p>
+<p class="key"><b>Averages of averages are wrong</b> unless the groups are the same size. Store the sum and count instead. The same applies to rates such as click-through rate.</p>
+<h3>By hand: when partial aggregation helps</h3>
+<p>100 million rows over 160 map tasks is 625,000 rows per task.</p>
+<ul>
+<li><b>By category (20 values):</b> each task sends at most 20 rows. 3,200 in total.</li>
+<li><b>By product (500,000 values, equally popular):</b> a task's 625,000 rows cover about 357,000 products. Around 57 million rows are sent in total: not much saved.</li>
+<li><b>By event_id (all different):</b> nothing is saved, and the attempt costs time.</li>
+<li>If a few products get most of the views, the saving for product is better. Popular keys are exactly what it compresses.</li>
+</ul>
+
+<h2>Joins: three main algorithms</h2>
+<div class="scroll"><table>
+<tr><th></th><th>Broadcast hash</th><th>Shuffled hash</th><th>Sort-merge</th></tr>
+<tr><td>Moves</td><td>Small side to every executor</td><td>Both sides, by key</td><td>Both sides, by key</td></tr>
+<tr><td>Then</td><td>Look up each large-side row in a hash table</td><td>Build a hash table per partition of one side</td><td>Sort both sides, walk through them together</td></tr>
+<tr><td>Must fit in memory</td><td>The whole small side, on every executor</td><td>Each partition of the build side</td><td>Not whole partitions. Rows sharing one key may need buffering</td></tr>
+<tr><td>Suffers from skew</td><td>Not from the join key</td><td>Yes, and may run out of memory</td><td>Yes, usually slow rather than fatal</td></tr>
+<tr><td>Good when</td><td>One side is small</td><td>One side is much smaller, but too big to copy</td><td>Both sides are large</td></tr>
+</table></div>
+<ul>
+<li>Spark broadcasts automatically below an <em>estimated</em> 10 MB. Estimates can be badly wrong, for example after a UDF filter or on compressed files that expand when decoded.</li>
+<li>A hint, <code>broadcast(products)</code>, raises the limit: 8 GB is the hard maximum, and memory usually stops you much earlier.</li>
+<li>A broadcast table is collected by the driver, built into a hash table, then passed between executors in pieces.</li>
+<li>The side whose unmatched rows must be kept cannot be the copied side. <code>A LEFT JOIN B</code> can broadcast B, but not A. No single executor could know that a copied row matched nowhere.</li>
+<li>Joins with no equality condition, such as a range of times, cannot use these. They compare many pairs of rows, so add an equality (for example the date) if you can.</li>
+</ul>
+<h3>By hand: copy or shuffle?</h3>
+<ul>
+<li>Large side 600 GB, small side 0.5 GB, 20 executors.</li>
+<li><b>Broadcast:</b> 0.5 × 20 = <b>10 GB</b> sent. If it triples in memory, each executor holds 1.5 GB.</li>
+<li><b>Sort-merge:</b> about 600.5 × 19/20 = <b>570 GB</b> sent, since 1 in 20 rows is already in the right place. Plus sorting.</li>
+<li>With a 5 GB small side the network cost is still lower, 100 GB, but 15 GB per executor may not fit. Memory decides, not network.</li>
+</ul>
+<h3>Joins that multiply rows</h3>
+<ul>
+<li>If a key appears m times on the left and k times on the right, the join produces <b>m × k</b> rows for it.</li>
+<li>One product with 1,000 views and 500 orders, joined on product_id, gives 500,000 rows.</li>
+<li>Check that the right side has one row per key before joining to add columns. Compare row counts before and after.</li>
+<li>To test only <em>whether</em> a match exists, use a <dfn>semi join</dfn> (keep rows with a match) or <dfn>anti join</dfn> (keep rows without). They never multiply rows.</li>
+</ul>
+<h2>Lab: choosing a join</h2>
+<p>Sizes are after filtering, as they would be sent. The lab assumes data triples in memory, and allows a broadcast to use 20% of an executor's memory.</p>
+<p class="predict"><b>Predict:</b> at what size of table B does broadcasting stop being the choice, and is the reason network or memory?</p>
+<div class="lab" id="lab-joins"></div>
+
+<h2>How many shuffle partitions?</h2>
+<ul>
+<li>Spark plans 200 by default, whatever the data size.</li>
+<li>A reasonable start is shuffle size ÷ 128 MB, and preferably at least the number of slots.</li>
+<li><b>By hand:</b> a 300 GB shuffle in 200 partitions is 1.5 GB each, and several times that in memory, so it spills. 300 × 1,024 / 128 = <b>2,400</b> partitions.</li>
+<li>With adaptive execution, start high. It merges small neighbouring partitions after seeing their true sizes, aiming for 64 MB by default.</li>
+</ul>
+<div class="scroll"><table>
+<tr><th></th><th>repartition(n)</th><th>coalesce(n)</th></tr>
+<tr><td>Shuffle</td><td>Yes</td><td>No</td></tr>
+<tr><td>Can increase the count</td><td>Yes</td><td>No</td></tr>
+<tr><td>Balance</td><td>Even, if no key is given. With a key, depends on the key</td><td>Whatever the merged partitions happen to hold</td></tr>
+<tr><td>Trap</td><td>Costs a full shuffle</td><td><code>coalesce(1)</code> makes the <em>whole stage</em> one task, including the scan before it</td></tr>
+</table></div>
+
+<h2>Skew</h2>
+<p><dfn>Skew</dfn> means some partitions hold far more work than others. The usual cause is a <dfn>hot key</dfn>: one value with a large share of the rows. Common ones are:</p>
+<ul>
+<li>null or a default such as 0, −1 or "unknown"</li>
+<li>a very popular item, a very large customer, or an automated visitor</li>
+<li>a date, if one day is far busier</li>
+</ul>
+<p>More partitions do not help: the hash sends equal keys to one place, however many places there are.</p>
+<h3>By hand: what one key costs</h3>
+<ul>
+<li>100 million rows, of which 20% share a key. 200 partitions, 40 slots, one million rows per second per slot.</li>
+<li>Other partitions: 80M / 200 = 0.4M rows, 0.4 seconds each. The hot one: 20M + 0.4M = <b>20.4M rows, 20.4 seconds</b>. That is 51 times the median.</li>
+<li>Evenly divided, the stage would take 100M / 40 = <b>2.5 seconds</b>.</li>
+<li>With 2,000 partitions, the hot one still has 20.04M rows. With 400 slots, it still takes 20 seconds.</li>
+</ul>
+<h3>Finding it</h3>
+<ul>
+<li>Compare the maximum task with the median: duration, rows read and shuffle bytes read. 10× is suspicious.</li>
+<li>If one task is slow but reads a <em>normal</em> amount, it is not data skew. Suspect a bad machine, or rows that are costly to process.</li>
+<li>Count rows per key on a sample: <code>groupBy(key).count().orderBy(desc("count"))</code>. Counting keys is safe because partial aggregation protects it.</li>
+</ul>
+<h3>Not every operation suffers</h3>
+<div class="scroll"><table>
+<tr><th>Operation with a hot key</th><th>Affected?</th><th>Why</th></tr>
+<tr><td>count, sum, max</td><td>Little</td><td>Each map task sends one row for the hot key</td></tr>
+<tr><td>Distinct count per key</td><td>Less than it looks</td><td>Values can be de-duplicated across tasks first. Trouble remains if the hot key has very many distinct values</td></tr>
+<tr><td>Join of two large tables</td><td>Yes</td><td>Every matching row must meet</td></tr>
+<tr><td>Window function</td><td>Yes</td><td>All rows of the key are needed, in order</td></tr>
+<tr><td>collect_list, applyInPandas</td><td>Yes, often OOM</td><td>All rows of the key are held at once</td></tr>
+<tr><td>Writing with partitionBy</td><td>Depends</td><td>If rows were first arranged by that column, one task writes the whole hot folder</td></tr>
+</table></div>
+<h3>Fixes, in the order to try them</h3>
+<div class="scroll"><table>
+<tr><th>Fix</th><th>Use it when</th><th>Cost or limit</th></tr>
+<tr><td>Remove or separate the hot key</td><td>It is null, a default, or automated traffic</td><td>Agree that the result is still correct</td></tr>
+<tr><td>Aggregate first</td><td>The later step needs only totals per key</td><td>Changes the detail available</td></tr>
+<tr><td>Broadcast join</td><td>The other side fits in memory</td><td>Memory</td></tr>
+<tr><td>Adaptive skew join</td><td>Sort-merge or shuffled hash join; on by default</td><td>Joins only, and subject to thresholds</td></tr>
+<tr><td>Salt the hot keys</td><td>A large join that the above does not fix</td><td>Copies rows of the other side; more code</td></tr>
+<tr><td>Change the calculation</td><td>Windows and per-group functions</td><td>For example, keep only each key's latest 1,000 rows, or add a date to the window's key if the meaning allows</td></tr>
+</table></div>
+<h3>Nulls in joins</h3>
+<ul>
+<li>A null key never equals anything. In an inner join, the optimiser normally drops nulls first.</li>
+<li>In a left join from a table with many nulls, those rows must be kept. They may all travel to one partition to match nothing.</li>
+<li>Split them: join the rows that have keys, then <code>union</code> the null rows with empty columns added.</li>
+<li>Example: 30% of views are by visitors who are not logged in, so user_id is null. A left join to <code>users</code> is skewed for no benefit.</li>
+</ul>
+
+<h2>Salting</h2>
+<p><dfn>Salting</dfn> adds a small number, the salt, to the key so that one key becomes several. With S salts, rows of the hot key spread over S salted keys, which usually land in different partitions.</p>
+<pre>hot, S = [17, 42], 16
+
+# Large side: hot rows pick one of S salts; other rows get 0
+views = views.withColumn("salt",
+    F.when(F.col("product_id").isin(hot), F.expr(f"pmod(hash(event_id), {S})"))
+     .otherwise(F.lit(0)))
+
+# Other side: hot rows are copied once per salt; other rows once
+prices = prices.withColumn("salt", F.explode(
+    F.when(F.col("product_id").isin(hot), F.array(*[F.lit(i) for i in range(S)]))
+     .otherwise(F.array(F.lit(0)))))
+
+joined = views.join(prices, ["product_id", "salt"])</pre>
+<ul>
+<li>Each left row still meets every matching right row exactly once, so inner and left joins stay correct.</li>
+<li>In a right or full outer join, an unmatched copied row would appear several times, so it is not safe as written.</li>
+<li>Choose S so the hot piece is near the others. Above, 20M / 16 = 1.25M rows per piece.</li>
+<li>The salt here comes from hashing event_id, not from a random number, so a retried task makes the same choice.</li>
+<li>For an aggregation, salting means aggregating twice: first by key and salt, then by key. Ordinary counts and sums already get this from partial aggregation.</li>
+</ul>
+
+<h2>Adaptive execution</h2>
+<p>At each shuffle the engine knows the true size of every partition. <dfn>Adaptive query execution</dfn> uses that before starting the next stage.</p>
+<ul>
+<li><b>Merges</b> small neighbouring partitions.</li>
+<li><b>Switches</b> a planned sort-merge join to broadcast if one side turns out small. The shuffle already written is not recovered, but later sorting and some network transfer are avoided.</li>
+<li><b>Splits</b> a skewed join partition: one more than 5 times the median <em>and</em> over 256 MB. The matching partition on the other side is read once per piece.</li>
+</ul>
+<p>It cannot undo a many-to-many join, split a key for a window, or fix a stage that has no shuffle before it.</p>
+<h2>Lab: skew and its fixes</h2>
+<ul>
+<li>100 million rows are shuffled by product_id, which has 500,000 values plus one hot key. 160 map tasks, 40 slots, 1 million rows per second per slot, 100 bytes per row.</li>
+<li>The chart shows the 50 largest partitions. <b>Best possible</b> is all rows reaching the stage, divided equally between slots.</li>
+<li>The time is for processing the shuffled rows only. It leaves out copying for salting and re-reading for adaptive splits.</li>
+</ul>
+<p class="predict"><b>Predict:</b> which fixes help a join, which help a window, and which operation needs no fix?</p>
+<div class="lab" id="lab-skew"></div>
+
+<h2>Global sorts and windows</h2>
+<ul>
+<li>A full <code>orderBy</code> samples the data to choose value ranges, sends each range to one partition, and sorts within each. Partitions are then in order.</li>
+<li>For the top 100 only, use <code>orderBy(...).limit(100)</code>: each task keeps its own 100, and those are merged.</li>
+<li>A window with no PARTITION BY puts <b>all rows in one partition</b>. It will not scale.</li>
+<li>To sort rows only within each output file, <code>sortWithinPartitions</code> avoids the shuffle.</li>
+</ul>
+
+<h2>The same ideas elsewhere</h2>
+<div class="scroll"><table>
+<tr><th>Idea</th><th>Spark</th><th>Beam / Dataflow</th><th>Flink</th><th>Serverless SQL warehouse</th></tr>
+<tr><td>Copy the small side</td><td>Broadcast join</td><td>Side input</td><td>Broadcast join or broadcast state</td><td>Broadcast join, chosen for you</td></tr>
+<tr><td>Join two large sides</td><td>Sort-merge</td><td>CoGroupByKey</td><td>Hash or sort-merge in batch; state per key in streaming</td><td>Hash join after repartitioning</td></tr>
+<tr><td>Partial aggregation</td><td>Automatic for built-ins</td><td>Combiners</td><td>Local-global aggregation</td><td>Automatic</td></tr>
+<tr><td>Hot keys</td><td>Adaptive, salting</td><td>Hot-key fanout for combiners, salting</td><td>Local-global, salting</td><td>Partly automatic; query changes</td></tr>
+</table></div>
+
+<h2>Check yourself</h2>
+<details class="q"><summary>199 of 200 tasks finished in a minute. One has run for an hour. What do you do?</summary>
+<ul><li>Compare its rows and bytes read with the median. If they are much larger, it is data skew.</li><li>Find the hot key on a sample and ask what it means. If it is null or a default, handle it separately.</li><li>If it is real: broadcast the other side, check why adaptive skew handling did not act, or salt that key.</li><li>If its input is normal: look for a bad machine, row multiplication in the join, or expensive rows.</li></ul>
+<div class="then"><b>And if it is a window function?</b> Salting is not valid. Reduce rows per key first, for example by time range or latest N, or change the definition with the people who use it.<br><b>And how do you stop it coming back?</b> Monitor the maximum-to-median ratio and the largest key's share.</div></details>
+<details class="q"><summary>Explain the difference between a broadcast and a sort-merge join, and when each is dangerous.</summary>
+<ul><li>Broadcast copies the small table everywhere; the large one stays. It is dangerous when the small side is bigger than estimated: the driver or executors run out of memory.</li><li>Sort-merge moves both sides by key and sorts them. It is dangerous with hot keys, or where both sides repeat keys.</li></ul>
+<div class="then"><b>And if the "small" table grows 10% a month?</b> It will eventually cross the limit and the job will suddenly change behaviour or fail. Monitor its size and test the larger plan beforehand.</div></details>
+<details class="q"><summary>Daily revenue per user: 2 million orders joined to 50 million users, then grouped by user and country. Improve it.</summary>
+<ul><li>Aggregate orders by user first: at most 2 million rows, probably fewer.</li><li>Join the result with only the user_id and country columns of users.</li><li>Grouping by user and then joining by user shares one arrangement, so orders move once.</li><li>The aggregated orders may be small enough to broadcast: perhaps 1 million rows × 16 bytes = 16 MB before overhead. Then users does not move at all.</li></ul>
+<div class="then"><b>And if it is five years of orders?</b> About 3.6 billion rows. Keep daily totals per user, then sum the days, rather than rereading the orders.</div></details>
+<details class="q"><summary>Why does a job that was fine at 1 TB become 30 times slower at 10 TB, not 10?</summary>
+<ul><li>Partitions no longer fit in memory, so they spill.</li><li>A broadcast no longer fits and becomes a shuffle of both sides.</li><li>Shuffle sections grow with the product of both task counts.</li><li>A many-to-many join grows with the square of the data.</li><li>A hot key grows past the point where it is hidden by other work.</li></ul>
+<div class="then"><b>And how would you tell which?</b> Compare the two plans first, then spill, task count, rows in and out of each join, and the maximum-to-median ratio.</div></details>
+<details class="q"><summary>You need a daily count of distinct users for any date range, instantly. How?</summary>
+<ul><li>Daily distinct counts cannot be added: one user may appear on several days.</li><li>If about 1–2% error is acceptable, store one HyperLogLog sketch per day and merge the days requested.</li><li>If it must be exact, keep one row per user per day, or a bitmap of users per day, and accept the cost.</li></ul>
+<div class="then"><b>And if they also want it by country and device?</b> Store a sketch per combination and merge. The number of combinations is the limit.</div></details>
+</section>
+
+<section class="mod" id="diagnosis" data-title="Diagnosing slow and failing jobs" data-num="5" data-min="45">
+<h1>Diagnosing slow and failing jobs</h1>
+<p class="lede">Find where the time goes before changing anything. Most wasted effort comes from tuning the wrong stage.</p>
+<h2>Terms reused</h2>
+<div class="scroll"><table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Stage, task, slot</td><td>Work between shuffles; one partition's share of it; a place to run one task</td></tr>
+<tr><td>Skew</td><td>Some partitions hold far more work than others</td></tr>
+<tr><td>Spill</td><td>Working data written to disk because memory is full</td></tr>
+<tr><td>Broadcast</td><td>Copying a small table to every executor</td></tr>
+<tr><td>OOM</td><td>Out-of-memory error</td></tr>
+</table></div>
+<h2>The method</h2>
+<ol>
+<li><b>Define the problem.</b> How slow, compared with what? Since when? Every run or some?</li>
+<li><b>Ask what changed.</b> Data volume or shape, code, configuration, cluster, other workloads, upstream timing.</li>
+<li><b>Find the stage</b> that takes the time. It may not be running tasks at all: queueing, planning and writing also take time.</li>
+<li><b>Compare tasks</b> within it: maximum against median.</li>
+<li><b>Form one hypothesis</b> that explains the evidence, and say what else you would see if it were true.</li>
+<li><b>Test it cheaply:</b> count rows per key, compare two plans, run one day.</li>
+<li><b>Fix one thing</b>, then measure again.</li>
+<li><b>Prevent it:</b> an alert, a check, or a test.</li>
+</ol>
+<p class="key">If users are affected, restore service first: rerun on a larger cluster, publish yesterday's data labelled as old, or undo the last change. Find the cause afterwards.</p>
+
+<h2>Three numbers that narrow it down</h2>
+<p>For the slow stage, find the <b>wall time</b> (start to finish), the <b>longest task</b>, and the <b>ideal time</b>:</p>
+<div class="eq">ideal time = total task time / slots</div>
+<div class="scroll"><table>
+<tr><th>What you see</th><th>It suggests</th></tr>
+<tr><td>Wall ≈ longest task, far above ideal</td><td>Skew, a bad machine, or input that cannot be split</td></tr>
+<tr><td>Wall ≈ ideal, longest task is short</td><td>Evenly divided work. Reduce the work, or add slots</td></tr>
+<tr><td>Wall far above both</td><td>Time outside tasks: waiting for machines, launching very many tasks, driver work, committing files</td></tr>
+</table></div>
+<h3>By hand</h3>
+<ul>
+<li>2,000 tasks averaging 1 minute, longest 3 minutes, 40 slots. Ideal = 2,000 / 40 = <b>50 minutes</b>.</li>
+<li>Wall time 52 minutes: healthy use of slots. Only less work or more slots will help.</li>
+<li>Wall time 4 hours: tasks explain only about 50 minutes. Look at scheduling, the driver and the cluster.</li>
+<li>Same total, but one task takes 2 hours and wall is 2 hours: more slots cannot help. Split that task.</li>
+</ul>
+
+<h2>Reading the metrics</h2>
+<div class="scroll"><table>
+<tr><th>Metric</th><th>If it is high</th></tr>
+<tr><td>Input bytes</td><td>Missing pruning or column selection; a full table reread</td></tr>
+<tr><td>Shuffle write</td><td>Too many rows or columns reach the wide step</td></tr>
+<tr><td>Shuffle fetch wait</td><td>Network or disk busy; very many tiny sections; unhealthy executors</td></tr>
+<tr><td>Spill to disk</td><td>Partitions too large for memory, or skew</td></tr>
+<tr><td>Garbage collection time</td><td>Memory pressure: too many objects, cores or cached blocks. Over about 10% of task time is worth a look</td></tr>
+<tr><td>Scheduler delay</td><td>Too many tiny tasks, or a busy driver</td></tr>
+<tr><td>Rows out ÷ rows in, for a join</td><td>Duplicate keys multiplying rows</td></tr>
+<tr><td>Executor losses</td><td>Containers over memory, reclaimed low-cost machines, disk full</td></tr>
+</table></div>
+<p><dfn>Garbage collection</dfn> is the JVM finding and freeing memory that is no longer used. Tasks pause or slow while it runs.</p>
+<h2>Reading a plan</h2>
+<ol>
+<li>Start at the scans. Are partition filters, pushed filters and columns what you expect?</li>
+<li>Count the <code>Exchange</code> operators. Can any be removed or made smaller?</li>
+<li>Which join algorithm is used, and which side is built?</li>
+<li>Are there Python UDF steps, or a <code>CartesianProduct</code> or <code>BroadcastNestedLoopJoin</code>? The last two compare many pairs of rows.</li>
+<li>Compare estimated and actual rows at each step. The first large error is often where a poor choice begins.</li>
+<li>Compare with the plan of a good run. A join that was broadcast last week may be sort-merge today.</li>
+</ol>
+
+<h2>Symptoms, causes and tests</h2>
+<div class="scroll"><table>
+<tr><th>Symptom</th><th>Likely causes</th><th>Test</th><th>Fixes</th></tr>
+<tr><td>One task much longer, with much more data</td><td>Skew</td><td>Count rows per key</td><td>Module 4's list</td></tr>
+<tr><td>One task longer, with normal data</td><td>Bad machine, expensive rows</td><td>Is it always the same machine? The same partition?</td><td>Replace the machine, speculative execution; isolate the rows</td></tr>
+<tr><td>All tasks slow, with spill</td><td>Partitions too large</td><td>Shuffle bytes ÷ partitions</td><td>More partitions, fewer columns, fewer cores per executor</td></tr>
+<tr><td>Few tasks, idle slots</td><td>coalesce, unsplittable files, low parallelism</td><td>Number of tasks against slots</td><td>Repartition; split files</td></tr>
+<tr><td>Very many short tasks</td><td>Small files, too many partitions</td><td>Average input per task</td><td>Compact; fewer partitions</td></tr>
+<tr><td>Long wait before the first task</td><td>Listing files, queueing, slow start</td><td>Driver log, queue metrics</td><td>Table metadata, reserved capacity</td></tr>
+<tr><td>Tasks finished but the job is not</td><td>Committing many files, driver-side code</td><td>Driver activity, number of output files</td><td>Fewer files, a table format</td></tr>
+<tr><td>Join outputs far more than it reads</td><td>Duplicate keys, missing join condition</td><td>Rows per key on each side</td><td>De-duplicate or aggregate first</td></tr>
+<tr><td>Repeated fetch failures</td><td>Executors dying, then recomputation</td><td>Why did the executors die?</td><td>Fix that cause first</td></tr>
+</table></div>
+
+<h2>Out of memory: where?</h2>
+<div class="scroll"><table>
+<tr><th>Where</th><th>Common causes</th><th>First moves</th></tr>
+<tr><td>Driver</td><td>collect, toPandas, large broadcast, millions of files or tasks</td><td>Write instead of collecting; remove the broadcast hint; compact</td></tr>
+<tr><td>Executor JVM heap</td><td>Skew, collect_list, large hash table, too many cores</td><td>Fix skew; more partitions; fewer cores per executor</td></tr>
+<tr><td>Container killed</td><td>Python workers, native libraries, many buffers</td><td>Smaller batches; more overhead memory; smaller groups</td></tr>
+</table></div>
+<p>If doubling memory is the first fix, also ask what happens when the data doubles.</p>
+
+<h2>Lab: mystery jobs</h2>
+<p>Six jobs. Read the evidence, choose a cause, then see why.</p>
+<div class="lab" id="lab-mystery"></div>
+
+<h2>Reducing cost</h2>
+<p>In rough order of value:</p>
+<ol>
+<li><b>Stop doing it.</b> Is the output read? Does it need to be hourly?</li>
+<li><b>Do it once.</b> Replace repeated computation in several jobs with one shared table.</li>
+<li><b>Do less.</b> Incremental instead of full; fewer columns; earlier filters.</li>
+<li><b>Read less.</b> Better layout.</li>
+<li><b>Waste less.</b> Match slots to the work; release idle machines; avoid a cluster kept for one long task.</li>
+<li><b>Pay less.</b> Discounted machines that may be taken away suit work that can be retried. Long shuffles suffer if they are reclaimed.</li>
+</ol>
+<ul>
+<li><dfn>Autoscaling</dfn> adds and removes machines automatically. It helps with varied stages, but not within one skewed stage.</li>
+<li>Track cost per useful unit, such as per million events. The total alone hides growth.</li>
+</ul>
+<h3>By hand: what idle time costs</h3>
+<ul>
+<li>A stage uses 400 slots. 399 finish in 5 minutes; one takes 60.</li>
+<li>Paid: 400 × 60 = 24,000 slot-minutes. Used: 399 × 5 + 60 = <b>2,055</b>. About 91% was wasted.</li>
+<li>Splitting that task into 12 saves both 55 minutes and most of the bill.</li>
+</ul>
+<h2>Check yourself</h2>
+<details class="q"><summary>A daily job went from 1 hour to 9 overnight. Walk through your first ten minutes.</summary>
+<ul><li>Is anyone blocked? Can yesterday's data be served, or the last change undone?</li><li>Compare input size, code version, configuration and plan with the last good run.</li><li>Find the stage with the extra time, and compare wall, longest task and ideal.</li><li>Follow the branch: skew, more work, or time outside tasks.</li><li>Test the leading idea on a sample before rerunning everything.</li></ul>
+<div class="then"><b>And if the data and code are unchanged?</b> Consider shared clusters, storage throttling, table statistics, upkeep that did not run, and a size crossing the broadcast limit.<br><b>And if it is fast when rerun?</b> Suspect contention or a bad machine. Compare the two runs by machine and time of day.</div></details>
+<details class="q"><summary>A stage has 500,000 tasks of 100 milliseconds each. What is wrong and what would you change?</summary>
+<ul><li>Total work is 50,000 slot-seconds, but launching 500,000 tasks at, say, 100 per second takes 5,000 seconds on its own.</li><li>Likely cause: small files or too many partitions.</li><li>Compact the input, let the reader combine more files per task, or reduce partitions.</li></ul>
+<div class="then"><b>And if you do not own the upstream table?</b> Compact a copy for yourself now, and agree file sizes with the owner.</div></details>
+<details class="q"><summary>How do you know your fix worked?</summary>
+<ul><li>The specific metric you predicted moved, such as maximum-to-median from 50 to 2.</li><li>Run time improved on comparable data, over several runs.</li><li>The output is the same: compare row counts, totals and a sample.</li></ul>
+<div class="then"><b>And if it is faster but row counts changed?</b> Treat it as a bug until explained. A dropped null or a removed duplicate can look like a speed-up.</div></details>
+<details class="q"><summary>The query plan is identical to last week's, and it is still slower. What next?</summary><p>The same plan can do more work: more rows, a new hot key, or more small files. Compare actual rows and bytes per operator. Then compare the environment: executors granted, losses, spill and throttling.</p>
+<div class="then"><b>And if actual rows are the same?</b> Look at CPU efficiency: different machine types, slower storage, changed memory settings or a new library version.</div></details>
+</section>
+
+<section class="mod" id="trust" data-title="Pipelines you can trust" data-num="6" data-min="50">
+<h1>Pipelines you can trust</h1>
+<p class="lede">Every pipeline will fail halfway, run twice and receive late data. A good one gives the right answer anyway, or says clearly that it cannot.</p>
+<h2>Orchestration</h2>
+<ul>
+<li>An <dfn>orchestrator</dfn> starts pipeline steps in the right order, retries them and records what happened.</li>
+<li>Steps form a <dfn>DAG</dfn> (directed acyclic graph): arrows show which step needs which, with no loops.</li>
+<li>Each run covers a <dfn>data interval</dfn>, such as 1 March from 00:00 to 24:00. That is not the time at which it happens to run.</li>
+<li>Pass the interval to the code. A step that uses "yesterday" or the current time gives a different answer when rerun.</li>
+<li>Start on <b>data being ready</b>, not only on a time. A job at 02:00 that assumes its input is complete will one day be wrong.</li>
+<li>Retry temporary faults with growing waits (<dfn>back-off</dfn>). Do not retry bad data endlessly.</li>
+<li>Keep heavy computation out of the orchestrator itself: it should start and watch jobs.</li>
+</ul>
+
+<h2>Safe to run again</h2>
+<p>An operation is <dfn>idempotent</dfn> if doing it twice has the same effect as doing it once.</p>
+<div class="scroll"><table>
+<tr><th>Write method</th><th>Idempotent?</th><th>Watch for</th></tr>
+<tr><td><b>Append</b> rows</td><td>No</td><td>A rerun duplicates rows</td></tr>
+<tr><td><b>Overwrite</b> one partition</td><td>Yes, if the input is the same</td><td>Must replace exactly what the run covers</td></tr>
+<tr><td><b>Merge</b> by key: update if present, insert if not</td><td>Yes, if keys are unique and older data cannot overwrite newer</td><td>Deletes at the source are missed unless handled</td></tr>
+<tr><td><b>Append, then de-duplicate</b> when reading</td><td>In effect</td><td>Needs a stable unique ID, and every reader must do it</td></tr>
+</table></div>
+<ul>
+<li>The <b>input</b> must also be fixed. Rerunning on a changing source gives new results: read a snapshot, or keep raw data.</li>
+<li>So must the <b>logic</b>: no random numbers without a fixed seed, no current time, no unordered "first" row.</li>
+<li><b>Side effects</b> such as emails and API calls need their own key, so that the receiver can ignore repeats. This is an <dfn>idempotency key</dfn>.</li>
+</ul>
+<h2>All or nothing</h2>
+<p>A reader should see the old result or the complete new one, never half.</p>
+<ol>
+<li><b>Write</b> to a place readers do not see.</li>
+<li><b>Audit</b> it: run the quality checks.</li>
+<li><b>Publish</b> in one step: commit a snapshot, swap a view or change a pointer.</li>
+</ol>
+<p>This is <dfn>write–audit–publish</dfn>. On object storage, renaming a folder is not one step: it is many copies and deletes, so it can be seen half done.</p>
+<h2>Lab: break it and run it again</h2>
+<ul>
+<li>Source: orders A to F for one day, worth 10 each. The run copies them to an output table.</li>
+<li><b>Crash:</b> the run stops after three rows.</li>
+<li>Change the source too: a late order, a correction, a cancellation. Compare the output with the truth.</li>
+</ul>
+<p class="predict"><b>Predict:</b> which strategy recovers from a crash and a rerun? Which misses the cancelled order?</p>
+<div class="lab" id="lab-rerun"></div>
+<p>Atomic publishing and idempotency are separate. Append with atomic publishing never shows half a run, but still duplicates on a rerun.</p>
+
+<h2>Full, incremental and change data</h2>
+<div class="scroll"><table>
+<tr><th>Approach</th><th>Reads</th><th>Good</th><th>Bad</th></tr>
+<tr><td><dfn>Full refresh</dfn></td><td>Everything, every time</td><td>Simple; corrects itself</td><td>Cost grows with history</td></tr>
+<tr><td><dfn>Incremental</dfn> by arrival or update time</td><td>Rows since last time</td><td>Cheap</td><td>Misses deletes, and rows with wrong timestamps</td></tr>
+<tr><td><dfn>Change data capture</dfn> (CDC)</td><td>The database's log of inserts, updates and deletes</td><td>Complete, including deletes; little load on the source</td><td>Ordering, schema changes and an initial snapshot to manage</td></tr>
+</table></div>
+<ul>
+<li>An incremental job remembers how far it got: a <dfn>high-water mark</dfn>. Save it only <em>after</em> the output is safely written.</li>
+<li>Read slightly before the mark and merge by key. Rows committed late with earlier timestamps are then caught.</li>
+<li>A daily total that is only ever added to will drift. Recompute it in full now and then, and compare.</li>
+</ul>
+
+<h2>Late data</h2>
+<p>An event is <dfn>late</dfn> if it arrives after its period was processed, for example from a phone that was offline.</p>
+<ul>
+<li><b>Reprocess a trailing window:</b> each night rebuild the last N days. Simple and idempotent.</li>
+<li><b>Process by arrival, then merge:</b> find which past days received rows, and rebuild only those.</li>
+<li><b>Close the books:</b> after a deadline, count late rows separately. Finance often needs this.</li>
+</ul>
+<h3>By hand: choosing N</h3>
+<ul>
+<li>Arrival: 97% on the day, 2.5% the next day, 0.4% by the day after that, 0.1% later.</li>
+<li>N = 1 gives 97%. N = 2 gives 99.5%. N = 3 gives <b>99.9%</b>.</li>
+<li>N = 3 triples the daily work. If it changes fewer rows than anyone would notice, N = 2 may do.</li>
+<li>Tell readers: yesterday is provisional, and days older than three are final.</li>
+</ul>
+
+<h2>Backfills</h2>
+<p>A <dfn>backfill</dfn> runs a pipeline over past intervals, to fix a bug or add a column.</p>
+<ol>
+<li>Decide the range, and whether the old inputs still exist and have the same meaning.</li>
+<li>Test on a few intervals, including an odd one, and compare old and new.</li>
+<li>Write to a separate version. Do not damage the live table.</li>
+<li>Limit how many intervals run at once, so that daily work and source systems are unaffected.</li>
+<li>Check, switch over, and rebuild what depends on it.</li>
+<li>Keep the old version until you are sure.</li>
+</ol>
+<h3>By hand</h3>
+<ul>
+<li>365 days × 40 minutes each, 10 at a time: 36.5 batches, so 37 × 40 minutes ≈ <b>25 hours</b>.</li>
+<li>If each day uses 40 slots, that is 400 slots for a day. Check that is available, and what it displaces.</li>
+</ul>
+<p class="key">Backfills expose hidden assumptions: today's code with old data, or <em>today's</em> product table joined to last year's clicks. Keep history of slowly changing tables (Module 8).</p>
+
+<h2>Data quality</h2>
+<div class="scroll"><table>
+<tr><th>Check</th><th>Question</th><th>Example</th></tr>
+<tr><td>Freshness</td><td>Is it recent enough?</td><td>Newest event is under 2 hours old</td></tr>
+<tr><td>Volume</td><td>Is the number of rows plausible?</td><td>Within 20% of the same weekday's recent average</td></tr>
+<tr><td>Schema</td><td>Are the columns and types as agreed?</td><td>price is a decimal and present</td></tr>
+<tr><td>Uniqueness</td><td>One row per key?</td><td>order_id and product_id together are unique</td></tr>
+<tr><td>Completeness</td><td>Are required values present?</td><td>user_id null in under 35% of rows</td></tr>
+<tr><td>Validity</td><td>Are values allowed?</td><td>quantity is above 0</td></tr>
+<tr><td>Reference</td><td>Do keys match another table?</td><td>99.9% of product_ids exist in products</td></tr>
+<tr><td>Reconciliation</td><td>Do totals agree with another source?</td><td>Revenue within 0.1% of the payments system</td></tr>
+<tr><td>Distribution</td><td>Has the shape changed?</td><td>Share of mobile is 45–60%</td></tr>
+</table></div>
+<ul>
+<li><b>Block</b> publication for errors that would mislead: duplicates, missing days. <b>Warn</b> for oddities.</li>
+<li>Send bad rows to a <dfn>quarantine</dfn> table with the reason, count them, and alert if the share is high. Dropping them silently hides problems.</li>
+<li>Check a <b>breakdown</b>, not just totals. One app version may send nothing while the total moves by 3%.</li>
+</ul>
+<h3>By hand: an alert threshold</h3>
+<ul>
+<li>Daily rows average 200 million with a <dfn>standard deviation</dfn> (typical distance from the average) of 6 million. Alerting beyond 3 of them means below <b>182</b> or above <b>218</b> million.</li>
+<li>Weekends differ from weekdays, so compare like with like, or the deviation is inflated and real problems are missed.</li>
+<li>Nine checks on 100 tables is 900 checks. If each gives a false alarm 0.3% of the time, that is <b>2.7 a day</b>. People learn to ignore those.</li>
+</ul>
+
+<h2>Agreements between teams</h2>
+<ul>
+<li>A <dfn>data contract</dfn> states a dataset's schema, meaning, one-row-per-what, freshness, quality and owner, and how changes are announced.</li>
+<li><dfn>Lineage</dfn> records which data came from which. It answers "what breaks if this changes?" and "where did this number come from?"</li>
+<li>A <dfn>service level objective</dfn> (SLO) is a target, such as "ready by 07:00 on 99% of days". A <dfn>service level agreement</dfn> (SLA) adds consequences.</li>
+<li><b>By hand:</b> 99% of days allows about 3.65 misses a year. A chain of five steps, each independently 99%, meets it on only 0.99<sup>5</sup> ≈ <b>95%</b> of days.</li>
+</ul>
+<h2>Testing and watching</h2>
+<ul>
+<li><b>Unit tests</b> on transformations with small hand-made data: nulls, duplicates, late rows, empty input.</li>
+<li><b>Run on real data in isolation</b> and compare with production before release.</li>
+<li><b>Monitor</b> run time, lateness, row counts, quality, cost, and <em>whether the job ran at all</em>.</li>
+<li><b>Alerts</b> should name the owner, the effect and the first step to take.</li>
+<li>After an incident, add the check that would have caught it earlier.</li>
+</ul>
+<h2>Check yourself</h2>
+<details class="q"><summary>A job failed at 60% and was rerun. Totals are now 60% too high. Explain and fix.</summary>
+<ul><li>It appended rows as it went, and the rerun appended them all again.</li><li>Now: rebuild the affected interval from raw data, and tell readers.</li><li>Afterwards: overwrite the interval, or merge by key, and publish atomically.</li><li>Add a uniqueness check before publishing.</li></ul>
+<div class="then"><b>And if there is no unique key?</b> Build one from stable fields, such as source, partition and position in the log. Or make the interval the unit and overwrite it.<br><b>And if readers already used the numbers?</b> Use lineage to find them, correct what depends on it, and say what changed.</div></details>
+<details class="q"><summary>How would you handle a source that updates rows and sometimes deletes them?</summary>
+<ul><li>CDC if available. Apply changes in order of a version number from the source, so an older change cannot overwrite a newer one.</li><li>Otherwise incremental merge by update time, plus a regular full comparison of keys to find deletes.</li><li>Mark rows as deleted rather than removing them, unless privacy requires removal.</li></ul>
+<div class="then"><b>And if two changes arrive out of order?</b> Keep the larger version and ignore the smaller. That also makes replay safe.</div></details>
+<details class="q"><summary>A dashboard shows a 10% drop in orders. Is it real?</summary>
+<ul><li>Check freshness and volume first: is the latest period complete?</li><li>Reconcile with the payments system.</li><li>Break it down by platform, version, country and hour. Real drops are rarely confined to one app version.</li><li>Look for changes: releases, schema, filters, upstream incidents.</li></ul>
+<div class="then"><b>And if only one app version dropped, from 14:00?</b> Likely a logging change. Compare events per order for that version, and ask whether the events can be recovered.</div></details>
+<details class="q"><summary>When should a failed quality check stop the pipeline?</summary><p>When wrong data is worse than old data: billing, training a model automatically, or duplicates in a source of truth. When freshness matters more, publish with a visible warning. Agree this with the users beforehand.</p>
+<div class="then"><b>And if it blocks every Monday?</b> The check ignores a weekly pattern. Fix the check; do not switch it off.</div></details>
+<details class="q"><summary>Design the rerun behaviour of a job that emails customers.</summary>
+<ul><li>Compute the list first and store it with a unique ID per customer and campaign.</li><li>The sender records each ID as sent, and passes it as an idempotency key to the email service.</li><li>A retry skips IDs already recorded.</li></ul>
+<div class="then"><b>And if it crashes after sending but before recording?</b> One email may repeat, unless the service rejects repeated keys. You can choose at most once or at least once; exactly once needs the receiver's help (Module 7).</div></details>
+</section>
+
+<section class="mod" id="streaming" data-title="Streaming" data-num="7" data-min="45">
+<h1>Streaming</h1>
+<p class="lede">Batch asks "what happened in this finished period?" Streaming has to answer while events are still arriving, late and out of order.</p>
+<h2>Terms reused</h2>
+<div class="scroll"><table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>Idempotent</td><td>Doing it twice has the same effect as once</td></tr>
+<tr><td>Atomic</td><td>All or nothing</td></tr>
+<tr><td>Throughput, latency</td><td>Amount per second; time until a result</td></tr>
+<tr><td>Hot key</td><td>One key with a large share of the rows</td></tr>
+</table></div>
+<h2>Do you need it?</h2>
+<div class="scroll"><table>
+<tr><th>Someone acts on the result within</th><th>Consider</th></tr>
+<tr><td>A day</td><td>Daily batch</td></tr>
+<tr><td>An hour</td><td>Hourly or incremental batch</td></tr>
+<tr><td>Minutes</td><td>Small, frequent batches (<dfn>micro-batches</dfn>) or streaming</td></tr>
+<tr><td>Seconds or less</td><td>Streaming, or computing in the request itself</td></tr>
+</table></div>
+<ul>
+<li>Ask "what would you do differently with the answer an hour sooner?" If nothing, use batch.</li>
+<li>Streaming costs more to run and operate: it is always on, holds state, and fails at 3 a.m.</li>
+<li>A mixture is common: fast approximate results from a stream, corrected nightly by batch.</li>
+</ul>
+
+<h2>The log</h2>
+<p>A <dfn>log</dfn> is an ordered, append-only list of events kept for some time. Kafka, Pub/Sub and Kinesis play this role, with different guarantees.</p>
+<ul>
+<li>A <dfn>producer</dfn> writes events and a <dfn>consumer</dfn> reads them. Neither needs to know about the other.</li>
+<li>A <dfn>topic</dfn> is a named log, usually split into <dfn>partitions</dfn>. These are not Spark partitions.</li>
+<li>In a partitioned log such as Kafka, each event has a position, its <dfn>offset</dfn>. Order is kept within a partition only.</li>
+<li>Events with the same key go to the same partition. Key by user_id and each user's events stay in order. A hot key makes a hot partition.</li>
+<li>Consumers in one <dfn>consumer group</dfn> share the partitions, and each partition has one reader in the group. So <b>partitions limit parallel readers</b>.</li>
+<li>Several groups can read the same topic independently. Reading does not remove events, so a consumer can <dfn>replay</dfn> from an older offset.</li>
+</ul>
+<h3>By hand: how many partitions?</h3>
+<ul>
+<li>The shop peaks at 7,000 events per second × 500 bytes = 3.5 MB/s. Bandwidth is not the limit.</li>
+<li>If one consumer handles 1,000 events per second, 7 are needed at peak. Allow double for catching up: <b>14 partitions</b> or more.</li>
+<li>Adding partitions later changes which partition a key maps to, which can break ordering for a time. Start with room to grow.</li>
+</ul>
+<h3>By hand: catching up after an outage</h3>
+<ul>
+<li>Events arrive at 2,300 per second. The consumer is down for 30 minutes: <b>4.14 million</b> waiting. This backlog is the <dfn>consumer lag</dfn>.</li>
+<li>It can process 3,000 per second, so it gains 700 per second. 4.14M / 700 = 5,914 seconds, about <b>1.6 hours</b>.</li>
+<li>At a capacity of 2,300 it would never catch up. Spare capacity sets recovery time.</li>
+</ul>
+
+<h2>Event time and processing time</h2>
+<ul>
+<li><dfn>Event time</dfn>: when it happened. <dfn>Processing time</dfn>: when the system handled it.</li>
+<li>A phone offline for an hour sends events with an hour's difference.</li>
+<li>Counting by processing time is simple, but the answer depends on delays. After an outage it shows a false spike, and a replay gives different results.</li>
+<li>Counting by event time is right, but raises a question: when is a period finished?</li>
+</ul>
+<h2>Windows</h2>
+<div class="scroll"><table>
+<tr><th>Window</th><th>Shape</th><th>Example</th></tr>
+<tr><td><dfn>Tumbling</dfn></td><td>Fixed length, no overlap</td><td>Orders per 10 minutes</td></tr>
+<tr><td><dfn>Sliding</dfn></td><td>Fixed length, starting at regular intervals, overlapping</td><td>Last hour, updated each 5 minutes</td></tr>
+<tr><td><dfn>Session</dfn></td><td>Per key, ends after a gap with no activity</td><td>A visit, ending after 30 quiet minutes</td></tr>
+</table></div>
+<p>A 60-minute window every 5 minutes puts each event in 12 windows: 12 times the updates, unless the engine shares partial results.</p>
+<h2>Watermarks</h2>
+<p>A <dfn>watermark</dfn> is the system's estimate: "I do not expect any more events from before this time." A common rule:</p>
+<div class="eq">watermark = latest event time seen − allowed delay</div>
+<ul>
+<li>When the watermark passes the end of a window, the window's result can be emitted and its data forgotten.</li>
+<li>A long delay gives <b>complete</b> results that are <b>slow</b> and need more memory. A short delay gives the opposite.</li>
+<li>An event for a closed window is <b>late</b>: drop it, send it to a separate output, or update the result already published.</li>
+<li>It is an estimate. It cannot know about a phone that is still offline.</li>
+<li>With several input partitions, the watermark follows the <em>slowest</em>. One idle partition can stop all output, unless it is marked idle.</li>
+<li>One event with a date in the future can push the watermark forward and make good events late. Reject impossible times.</li>
+</ul>
+<h3>By hand</h3>
+<ul>
+<li>Window 10:00–10:10, allowed delay 5 minutes. An event stamped 10:15 arrives: watermark = 10:10, so the window closes.</li>
+<li>Then an event stamped 10:08 arrives. It is late, though it is only 7 minutes older than the newest.</li>
+<li>If no newer event arrives, the watermark does not move and the window stays open.</li>
+</ul>
+<p>A <dfn>trigger</dfn> decides when to output: early estimates, on the watermark, or again for late events. The reader must know whether a new output <b>replaces</b> or <b>adds to</b> the last.</p>
+<h2>Lab: move the watermark</h2>
+<ul>
+<li>240 events over 60 minutes, in 10-minute tumbling windows. Most arrive within a minute or two; some much later.</li>
+<li>Each dot is an event: across is arrival, up is event time. Orange dots were late and dropped. The line is the watermark.</li>
+</ul>
+<p class="predict"><b>Predict:</b> what allowed delay captures 99%? What happens to it when one phone was offline?</p>
+<div class="lab" id="lab-watermark"></div>
+
+<h2>State</h2>
+<p><dfn>State</dfn> is what an operator remembers between events: counts, open windows, rows waiting for a join.</p>
+<ul>
+<li>It is kept per key, often on local disk, and saved regularly to durable storage as a <dfn>checkpoint</dfn>.</li>
+<li>After a failure, the job restores the checkpoint and replays the log from the offsets saved with it.</li>
+<li>State must have a limit. Without a watermark or an expiry time, it grows for ever.</li>
+<li>Changing the number of workers or the code may require the state to be moved or migrated.</li>
+</ul>
+<h3>By hand: state for a join</h3>
+<ul>
+<li>Join orders to clicks from the previous hour. The job must remember an hour of clicks.</li>
+<li>2,300 × 3,600 = 8.3 million clicks. At 200 bytes each in state, about <b>1.7 GB</b>. That is easy.</li>
+<li>For 7 days it is 168 times more: about <b>280 GB</b>. Consider keeping only the last click per user and product, or doing it in batch.</li>
+</ul>
+<p>Two streams can be joined safely only with a <b>time limit</b>, such as "click up to 1 hour before order". Joining a stream to a table means choosing the table's value now, or its value at event time.</p>
+
+<h2>Delivery guarantees</h2>
+<div class="scroll"><table>
+<tr><th>Guarantee</th><th>How</th><th>Failure causes</th></tr>
+<tr><td><dfn>At most once</dfn></td><td>Save progress, then process</td><td>Lost events</td></tr>
+<tr><td><dfn>At least once</dfn></td><td>Process, then save progress</td><td>Repeated events</td></tr>
+<tr><td><dfn>Exactly once</dfn>, in effect</td><td>At least once, plus results applied only once</td><td>Neither, within a defined boundary</td></tr>
+</table></div>
+<ul>
+<li>Events may be <em>processed</em> more than once. "Exactly once" means the <em>effect</em> appears once.</li>
+<li><b>Inside an engine:</b> state and offsets are saved together, so both go back together.</li>
+<li><b>At the output:</b> needs an idempotent write (a stable key, replace) or a transaction that includes the offsets.</li>
+<li>An engine's promise stops at its boundary. An email or an ordinary API call is not covered.</li>
+<li>De-duplicating by event_id needs state for as long as repeats may arrive.</li>
+</ul>
+
+<h2>When things go wrong</h2>
+<ul>
+<li><dfn>Backpressure</dfn>: a slow step makes the steps before it slow down. The log absorbs the difference as lag.</li>
+<li><dfn>Poison event</dfn>: one that always fails. Retrying for ever blocks its partition. After a few tries, move it to a <dfn>dead-letter</dfn> queue and alert.</li>
+<li><b>Lag grows steadily:</b> capacity is too low, or a dependency is slow. <b>Lag on one partition:</b> a hot key or a stuck event.</li>
+<li><b>Log retention is shorter than the outage:</b> data is lost. Also copy events to cheap storage.</li>
+<li>Watch lag in <em>seconds</em>, watermark delay, late events, state size, checkpoint duration and failures.</li>
+</ul>
+<h2>Rebuilding the past</h2>
+<ul>
+<li><dfn>Lambda</dfn> architecture: a fast stream and a separate accurate batch job. Two versions of the logic can disagree.</li>
+<li><dfn>Kappa</dfn> architecture: streaming only. Rebuild by replaying the log through new code, writing to a new output, then switching.</li>
+<li>A compromise: share the transformation code, stream recent data, and rebuild history in batch from raw storage.</li>
+</ul>
+<h2>Check yourself</h2>
+<details class="q"><summary>A product manager wants "real-time" sales figures. What do you do first?</summary>
+<ul><li>Ask which decision depends on them, how quickly it is made, and what error is acceptable.</li><li>If someone looks every 15 minutes, a 5-minute micro-batch is enough.</li><li>Agree the definition: do cancelled and late orders change earlier numbers?</li></ul>
+<div class="then"><b>And if it triggers automatic price changes?</b> Seconds may matter, and so do wrong values. Add limits, checks and a way to stop it.</div></details>
+<details class="q"><summary>Explain a watermark to someone who has not met it.</summary><p>Events arrive out of order, so a system must decide when it has probably seen everything for a period. The watermark is that moving line. Wait longer and results are more complete but later.</p>
+<div class="then"><b>And if 2% of events arrive a day late?</b> Do not hold the window for a day. Emit on time, then correct in batch or by updating the earlier result.</div></details>
+<details class="q"><summary>Your consumer crashed and some orders were counted twice. Why, and how do you stop it?</summary>
+<ul><li>It wrote results, then crashed before saving its offset. After restart it processed the same events again.</li><li>Write by key so that a repeat replaces the earlier result, store offsets in the same transaction as the results, or use an engine whose state and offsets are saved together.</li></ul>
+<div class="then"><b>And if the output is an increment, such as "add 1"?</b> Store counts with the last offset applied, and ignore older offsets. Or write the total, not the change.</div></details>
+<details class="q"><summary>Count distinct visitors per hour, live, for 10 million visitors a day. What limits you?</summary>
+<ul><li>Exact counting remembers every visitor in the hour: perhaps 1 million × 50 bytes = 50 MB. That is fine.</li><li>By product as well, the number of pairs may be very large. Use HyperLogLog sketches per product, which also merge across hours.</li><li>Choose the window and lateness. State must expire.</li></ul>
+<div class="then"><b>And if one product gets half the traffic?</b> Aggregate in pieces by product and salt, then merge the sketches.</div></details>
+<details class="q"><summary>One partition's lag grows while the others are at zero. Causes?</summary><p>A hot key; an event that keeps failing; a slow or stuck consumer; or a slow dependency used only by those keys. Compare event rate with processing rate for that partition, then its logs.</p>
+<div class="then"><b>And if it is a hot key that must stay in order?</b> Only that key's work is serial. Make the per-event step cheaper, move slow work after it, or ask whether order is needed for all event types.</div></details>
+</section>
+
+<section class="mod" id="mldata" data-title="Data for machine learning" data-num="8" data-min="55">
+<h1>Data for machine learning</h1>
+<p class="lede">A pipeline can run perfectly and still produce a training set that is wrong. Most such errors are about time: using something before it was known.</p>
+<h2>Terms</h2>
+<div class="scroll"><table>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td><dfn>Example</dfn></td><td>One row of training data: features and a label</td></tr>
+<tr><td><dfn>Feature</dfn></td><td>A value given to the model</td></tr>
+<tr><td><dfn>Label</dfn></td><td>The outcome to predict</td></tr>
+<tr><td><dfn>Prediction time</dfn></td><td>The moment at which the model would have been asked</td></tr>
+<tr><td><dfn>Training</dfn>, <dfn>serving</dfn></td><td>Fitting the model on past data; using it on new cases</td></tr>
+</table></div>
+
+<h2>Grain: one row is one what?</h2>
+<p>The <dfn>grain</dfn> of a table is what one row stands for. State it before anything else.</p>
+<ul>
+<li>"One row per order" and "one row per product in an order" give different totals when order values are added.</li>
+<li>Joining tables of different grain multiplies rows (Module 4).</li>
+<li>For training: one row per user per day? Per product shown? It fixes the prediction time, label and sampling.</li>
+</ul>
+<h3>Facts, dimensions and history</h3>
+<ul>
+<li>A <dfn>fact</dfn> table records events or measurements: clicks, orders. A <dfn>dimension</dfn> describes things: products, users.</li>
+<li>A <dfn>star schema</dfn> is facts with keys pointing to dimensions. A wide, pre-joined table reads faster but repeats data, and is harder to correct.</li>
+<li>Dimensions change. Keeping only the current value (<dfn>type 1</dfn> history) loses the past. Adding a row per version with valid-from and valid-to times (<dfn>type 2</dfn>) keeps it.</li>
+</ul>
+<div class="scroll"><table>
+<tr><th>product_id</th><th>category</th><th>valid_from</th><th>valid_to</th></tr>
+<tr><td>17</td><td>Toys</td><td>2025-01-01</td><td>2026-02-10</td></tr>
+<tr><td>17</td><td>Games</td><td>2026-02-10</td><td>(open)</td></tr>
+</table></div>
+<p>Join on product_id <b>and</b> valid_from ≤ event time &lt; valid_to. Using a closed start and an open end stops a row matching two versions.</p>
+
+<h2>Defining the label</h2>
+<ul>
+<li>Example: "bought the product within 7 days of viewing it". State the starting event, the outcome and the window.</li>
+<li>A view made yesterday has not had 7 days. Its label is not 0; it is <b>unknown</b>. Only use examples whose window has closed: they are <dfn>mature</dfn>.</li>
+<li>Returns and cancellations may reverse a label later. Decide whether they count.</li>
+<li>Was the item even <em>seen</em>? Record an <dfn>impression</dfn> when something is shown. Without impressions, "did not click" and "was never shown" look the same.</li>
+<li>Remove automated traffic, employees and test accounts before making labels.</li>
+</ul>
+
+<h2>Leakage</h2>
+<p><dfn>Leakage</dfn> is training on information that would not be available at prediction time. The model looks excellent offline and disappoints in use.</p>
+<div class="scroll"><table>
+<tr><th>Kind</th><th>Example</th><th>Prevention</th></tr>
+<tr><td>Future feature</td><td>Today's total views joined to a morning's prediction</td><td>Point-in-time join</td></tr>
+<tr><td>Overwritten value</td><td>Current account status used for last year's rows</td><td>Keep history</td></tr>
+<tr><td>Result of the label</td><td>"Has a delivery address", filled in on purchase</td><td>Ask how and when each column is written</td></tr>
+<tr><td>Preparation on all data</td><td>Scaling or category averages computed with test rows</td><td>Fit on training data only</td></tr>
+<tr><td>Same entity in both sets</td><td>One session's rows in training and test</td><td>Split by user, session or time</td></tr>
+<tr><td>Duplicates</td><td>Repeated events on both sides of the split</td><td>De-duplicate before splitting</td></tr>
+</table></div>
+
+<h2>Point-in-time joins</h2>
+<p>For each example, use the <b>latest feature value that was available at prediction time</b>. This is a <dfn>point-in-time join</dfn>, or as-of join.</p>
+<p>Every feature value has two times:</p>
+<ul>
+<li>its <b>event time</b>: the period it describes, and</li>
+<li>its <b>available time</b>: when the system could first use it.</li>
+</ul>
+<p>Views up to midnight, computed by a job that finishes at 06:00, describe midnight but are available from 06:00. A prediction at 03:00 must use the day before's. <b>Join on available time.</b></p>
+<pre>SELECT * FROM (
+  SELECT e.*, f.views_7d,
+         ROW_NUMBER() OVER (PARTITION BY e.example_id
+                            ORDER BY f.available_at DESC) AS n
+  FROM examples e
+  LEFT JOIN features f
+    ON  f.user_id = e.user_id
+    AND f.available_at &lt;= e.predicted_at
+    AND f.available_at &gt;  e.predicted_at - INTERVAL 7 DAYS
+) WHERE n = 1</pre>
+<ul>
+<li>This is correct but can multiply rows first: a user with 20 examples and 90 feature rows could make 1,800 pairs. The 7-day limit reduces that, and rejects stale values.</li>
+<li>At scale: put examples and feature rows together, sort by user and time, and carry the last feature forward. That is one shuffle and no multiplication. Many engines have an as-of join that does it.</li>
+<li>A very active user, or a robot, is a hot key here.</li>
+<li>If updates can be corrected later, keep both the original and the correction. Training should see what serving would have seen.</li>
+</ul>
+<h2>Lab: find the leaked rows</h2>
+<p>One user's feature, views up to the end of each day, is available at 06:00 the next morning. Predictions are made at various times. Choose a join rule and see which feature row each prediction gets.</p>
+<p class="predict"><b>Predict:</b> which rules leak? Can a rule that uses only finished days still leak?</p>
+<div class="lab" id="lab-pit"></div>
+
+<h2>Choosing examples</h2>
+<ul>
+<li><b>Too many negatives:</b> if 1% of views lead to purchases, keep all positives and a random share w of negatives. Training is cheaper.</li>
+<li>That changes the model's probabilities. If it predicts p′ on the sampled data, the corrected value is:</li>
+</ul>
+<div class="eq">p = p′ / ( p′ + (1 − p′) / w )</div>
+<ul>
+<li><b>By hand:</b> true rate 1%, keep 10% of negatives (w = 0.1). In the sample, the rate is 0.01 / (0.01 + 0.099) = <b>9.2%</b>. Corrected: 0.0917 / (0.0917 + 0.9083 / 0.1) = <b>1.0%</b>.</li>
+<li>Do <em>not</em> sample the evaluation set this way, unless you weight it back.</li>
+<li>Sample by hashing a stable ID, so reruns choose the same rows. Sampling <em>users</em> keeps histories whole; sampling rows does not.</li>
+<li>Limit the number of examples from one user, if a few would dominate.</li>
+</ul>
+<h3>Splitting</h3>
+<ul>
+<li>If the model predicts the future, split by <b>time</b>: train on earlier, test on later.</li>
+<li>Leave a <b>gap</b> as long as the label window, so a training label does not depend on events in the test period.</li>
+<li>If it must work for new users, also hold out users.</li>
+</ul>
+
+<h2>Training and serving must agree</h2>
+<p><dfn>Training–serving skew</dfn> is a difference between the features used in training and in serving. It is unrelated to data skew.</p>
+<div class="scroll"><table>
+<tr><th>Cause</th><th>Example</th></tr>
+<tr><td>Two implementations</td><td>SQL in training, service code online, with different rounding or null handling</td></tr>
+<tr><td>Different freshness</td><td>Training uses end-of-day values, serving uses values a day old</td></tr>
+<tr><td>Different source</td><td>Cleaned logs against raw requests</td></tr>
+<tr><td>Different defaults</td><td>Missing is 0 in one and an average in the other</td></tr>
+</table></div>
+<ul>
+<li><b>One definition</b>, used by both.</li>
+<li><b>Log the features actually served</b>, with the prediction, and train on those. This is the most reliable, but a new feature has no history until logging starts.</li>
+<li><b>Compare</b> logged and recomputed values regularly, and alert on mismatches.</li>
+</ul>
+<h3>Feature stores</h3>
+<p>A <dfn>feature store</dfn> keeps feature definitions and values for both uses:</p>
+<ul>
+<li>An <b>offline</b> store with full history, for point-in-time training sets.</li>
+<li>An <b>online</b> store with the latest values by key, for millisecond reads.</li>
+<li>A <b>registry</b> of definitions, owners and versions.</li>
+</ul>
+<p>It helps when many models share features and some are served online. For one batch model, well-kept tables may be enough.</p>
+
+<h2>How predictions are served</h2>
+<div class="scroll"><table>
+<tr><th></th><th>Batch</th><th>Online</th><th>Hybrid</th></tr>
+<tr><td>How</td><td>Score everyone nightly, store results</td><td>Score on request</td><td>Precompute the expensive parts, finish on request</td></tr>
+<tr><td>Good</td><td>Simple, cheap per score, easy to check</td><td>Uses current context, scores only what is needed</td><td>Balance</td></tr>
+<tr><td>Bad</td><td>Out of date; wasted on inactive users</td><td>Latency limits, harder to operate</td><td>More parts to keep in step</td></tr>
+<tr><td>If it fails</td><td>Serve yesterday's</td><td>Need a fallback answer</td><td>Fall back to the precomputed part</td></tr>
+</table></div>
+<ul>
+<li>Publish a batch of predictions atomically: one run ID, one model version.</li>
+<li>When an embedding model changes, <b>all</b> its embeddings must be recomputed. Vectors from different versions cannot be compared. Build a new index, then switch the index and the query model together.</li>
+<li>Keep predictions with model version, feature values and time. They are tomorrow's training data and today's debugging record.</li>
+</ul>
+
+<h2>Reproducing a model</h2>
+<p>You should be able to say which data, code and settings made any model:</p>
+<ul>
+<li>data snapshot IDs, not only table names</li>
+<li>code version, library versions, parameters and random seeds</li>
+<li>the query that chose examples, and the split</li>
+<li>evaluation results, and who approved it</li>
+</ul>
+<p>Retention may delete old snapshots. Keep a copy of the training set if you must reproduce it, unless it holds data that must be deleted.</p>
+
+<h2>Watching data in use</h2>
+<div class="scroll"><table>
+<tr><th>Watch</th><th>For</th></tr>
+<tr><td>Feature values</td><td>Nulls, ranges and shape compared with training</td></tr>
+<tr><td>Freshness of each feature</td><td>A pipeline that stopped, while serving continues with old values</td></tr>
+<tr><td>Predictions</td><td>Sudden change in average or spread</td></tr>
+<tr><td>Outcomes</td><td>Accuracy and calibration, once labels arrive</td></tr>
+<tr><td>Segments</td><td>One country or app version going wrong</td></tr>
+</table></div>
+<ul>
+<li><dfn>Drift</dfn> is change over time in inputs, or in how inputs relate to outcomes. The first is visible at once. The second needs labels.</li>
+<li>Investigate a data bug before retraining. Retraining on broken data makes the bug permanent.</li>
+<li><b>Feedback loops:</b> the model decides what is shown, and so what is learned. Keep a small share of randomised traffic and record the probability of each choice.</li>
+</ul>
+<h2>Privacy</h2>
+<ul>
+<li>Collect only what is needed, state why, limit access and set retention.</li>
+<li>Replace identities with random tokens, and keep the mapping separate. This reduces risk but the data is still personal. Hashing a guessable value such as an email can often be reversed by guessing.</li>
+<li><b>Deletion requests</b> must reach raw data, derived tables, caches, snapshots and training sets. Lineage tells you where. Models already trained may also need attention.</li>
+<li>Two designs help: rewriting files that contain the person, or encrypting each person's data with their own key and destroying the key.</li>
+<li>Carry consent into the pipeline as data, so that filters are applied the same way everywhere.</li>
+</ul>
+<h2>Check yourself</h2>
+<details class="q"><summary>Offline accuracy is superb and the online test shows nothing. What do you check?</summary>
+<ul><li>Leakage: look at the strongest features. When is each written?</li><li>Training–serving skew: compare logged serving features with training features for the same cases.</li><li>The split: time, users, duplicates, gap.</li><li>The evaluation: does the offline population match live traffic? Is the metric the one that matters?</li><li>The test itself: did the new model really serve, with enough traffic?</li></ul>
+<div class="then"><b>And if one feature gives most of the accuracy?</b> Treat it as suspect. Recompute it as of prediction time and retrain.<br><b>And if features match exactly?</b> Offline data may reflect only what the old model chose to show.</div></details>
+<details class="q"><summary>Design a training set for "will this user buy within 7 days?"</summary>
+<ul><li>Grain: one row per active user per day, predicted at 06:00 each day.</li><li>Label: any non-cancelled order in the next 7 days. Only include days at least 7 days old.</li><li>Features: as available at 06:00, by as-of join.</li><li>Sample users by hash. Split by time with a 7-day gap.</li><li>Check: unique user and day, positive rate by day, nulls, feature age.</li></ul>
+<div class="then"><b>And if cancellations take 30 days?</b> Either wait 37 days, or predict the order and adjust for cancellations separately.<br><b>And at 10 million active users for a year?</b> 3.65 billion rows. Sample users, and partition by prediction date.</div></details>
+<details class="q"><summary>Why is the timestamp on a feature not enough?</summary><p>It may say which period the value describes, not when it became available. Pipelines finish late and values are corrected. Serving could only use what had arrived, so the training join must use the available time.</p>
+<div class="then"><b>And if available time was never recorded?</b> Estimate it conservatively: period end plus a high percentile of pipeline delay. Start recording it now.</div></details>
+<details class="q"><summary>When is a feature store not worth it?</summary><p>One or two models, only batch scoring, few shared features. Versioned tables, shared code and as-of joins give most of the benefit with fewer parts.</p>
+<div class="then"><b>And what would change your mind?</b> Several teams rebuilding the same features, low-latency serving, or repeated skew incidents.</div></details>
+<details class="q"><summary>A feature pipeline stopped three days ago and nobody noticed. What should have happened?</summary>
+<ul><li>A freshness alert on the feature itself, not just on the job.</li><li>A maximum age at serving: past it, use a default the model saw in training, or a simpler model.</li><li>Feature age logged with each prediction, so that affected predictions can be found and excluded from training.</li></ul>
+<div class="then"><b>And if the model barely got worse?</b> Useful to know: perhaps the feature can be refreshed less often, at lower cost.</div></details>
+</section>
+
+<section class="mod" id="design" data-title="Designing a whole system" data-num="9" data-min="80">
+<h1>Designing a whole system</h1>
+<p class="lede">Briefs are vague on purpose or by accident. A method gives you somewhere to start, and makes your reasoning easy for others to follow and challenge.</p>
+<h2>A method in seven steps</h2>
+<div class="scroll"><table>
+<tr><th>Step</th><th>Produce</th><th>Share of 35 min</th></tr>
+<tr><td>1. Purpose</td><td>Who uses the output, for which decision, and how quickly</td><td>4</td></tr>
+<tr><td>2. Numbers</td><td>Rows, bytes, rate, retention, growth</td><td>4</td></tr>
+<tr><td>3. Output first</td><td>The final table: grain, columns, freshness, consumers</td><td>5</td></tr>
+<tr><td>4. Flow</td><td>A simple diagram from sources to output</td><td>8</td></tr>
+<tr><td>5. Hard part</td><td>The one or two places most likely to break or be slow, in depth</td><td>7</td></tr>
+<tr><td>6. Failure and trust</td><td>Reruns, late data, checks, backfill, monitoring</td><td>5</td></tr>
+<tr><td>7. Trade-offs</td><td>Cost, what you left out, what changes at 10 times</td><td>2</td></tr>
+</table></div>
+<h3>Questions worth asking</h3>
+<ul>
+<li><b>Use:</b> What decision is made? What happens if it is wrong, or late? Which is worse?</li>
+<li><b>Data:</b> What does one row mean? Can rows repeat, change, arrive late or be deleted? Is there a unique ID?</li>
+<li><b>Scale:</b> How much now, at peak, and in two years? Are a few keys very large?</li>
+<li><b>Time:</b> How fresh? How much history?</li>
+<li><b>Limits:</b> Existing tools, budget, privacy, team size.</li>
+</ul>
+<p>Ask the few whose answers would change the design. For the rest, state an assumption and move on.</p>
+<h3>Choosing components</h3>
+<div class="scroll"><table>
+<tr><th>Need</th><th>Simple choice</th><th>Move on when</th></tr>
+<tr><td>Collect events</td><td>Hourly files to object storage</td><td>Several consumers, or freshness in minutes → a log</td></tr>
+<tr><td>Transform</td><td>Scheduled SQL in a warehouse</td><td>Complex code, very large joins or files → a distributed engine</td></tr>
+<tr><td>React in seconds</td><td>Micro-batches</td><td>Sub-second results, or much state → a stream processor</td></tr>
+<tr><td>Store history</td><td>Partitioned Parquet with a table format</td><td>Rarely</td></tr>
+<tr><td>Read by key in milliseconds</td><td>Relational database</td><td>High rates or size → a key-value store</td></tr>
+<tr><td>Summaries for people</td><td>Warehouse tables</td><td>Many users, sub-second → pre-aggregated or real-time OLAP store</td></tr>
+<tr><td>Find similar items</td><td>Compare with all, if thousands</td><td>Millions → a vector index</td></tr>
+</table></div>
+<h3>Saying it well</h3>
+<ul>
+<li>Summarise the goal in one sentence and check it.</li>
+<li>Give an answer, then the reason, then the alternative: "Daily batch, because the decision is daily. If it became hourly, I would…"</li>
+<li>Name components by role first: "a log", "a key-value store". Products come second.</li>
+<li>Label assumptions as assumptions, and say what would change your mind.</li>
+<li>Say "I have not used that. I would check X" rather than guessing.</li>
+<li>If you find a mistake, say so and repair it.</li>
+</ul>
+
+<h2>Worked case 1: a daily product report</h2>
+<p><b>Brief:</b> "We want to see how products are performing."</p>
+<h3>1–2. Purpose and numbers</h3>
+<ul>
+<li>Ask: who uses it? <em>Buyers, each morning at 08:00, to choose what to restock.</em> So daily batch is enough.</li>
+<li>200M clicks (20 GB) and 2M orders a day; 500,000 products. Small daily input, two years of history.</li>
+</ul>
+<h3>3. Output</h3>
+<ul>
+<li>Grain: one row per product per day in the shop's time zone.</li>
+<li>Columns: views, visitors (sketch), units, revenue, cancelled units, category on that day.</li>
+<li>500,000 × 730 days = 365 million rows at most. Small. Partition by date.</li>
+<li>Store sums and counts, so that rates can be computed for any period: conversion = total orders ÷ total views.</li>
+</ul>
+<h3>4. Flow</h3>
+<ol>
+<li>Clicks arrive in raw storage; orders by CDC from the shop's database.</li>
+<li>Clean: remove duplicates by event_id and automated visitors, into tables by event date.</li>
+<li>Aggregate each source to product and day <b>before</b> joining.</li>
+<li>Full outer join on product and day: some products sell without views, and the other way round.</li>
+<li>Join product history as of that day. Check, then publish.</li>
+</ol>
+<h3>5. Hard parts</h3>
+<ul>
+<li><b>Meaning:</b> conversion by day compares views with orders that may follow a different day's view. State which definition is used.</li>
+<li><b>Skew:</b> none in the counts, because of partial aggregation.</li>
+<li><b>Joining before aggregating</b> would multiply views by orders. This is the most likely bug.</li>
+</ul>
+<h3>6–7. Trust and trade-offs</h3>
+<ul>
+<li>Rebuild the last 3 days each night and overwrite by date. Mark yesterday as provisional.</li>
+<li>Checks: unique product and day, revenue against payments within 0.1%, volumes by platform.</li>
+<li>Ready by 06:00, leaving two hours for a rerun. If it fails, keep yesterday's and say so.</li>
+<li>At 10 times: 200 GB a day is still modest. I left out live figures, because the decision is daily.</li>
+</ul>
+
+<h2>Worked case 2: nightly recommendations</h2>
+<p><b>Brief:</b> "Every user should see fresh recommendations on the home page."</p>
+<h3>1–2. Purpose and numbers</h3>
+<ul>
+<li>Ask: how fresh? <em>Reflect yesterday; must load in 50 ms.</em> How many users are active? <em>10 million a day of 50 million.</em></li>
+<li>All users × 500 candidates = 25 billion scores. Users active in the last 30 days, say 20 million, × 500 = <b>10 billion</b>: 60% less.</li>
+<li>Output: 20M × 50 items × 12 bytes = <b>12 GB</b>. Fits a key-value store easily.</li>
+</ul>
+<h3>3. Output</h3>
+<ul>
+<li>Grain: one row per user per run: ordered items with scores, run ID, model version, time.</li>
+<li>Fallback for other users: popular items by country.</li>
+</ul>
+<h3>4. Flow</h3>
+<ol>
+<li>Build user features from the last 90 days. Update daily summaries rather than rereading 90 days.</li>
+<li>Get about 500 candidates per user from a vector index over 500,000 products.</li>
+<li>Score in batches: partition by user, broadcast item features and model, load the model once per worker.</li>
+<li>Keep the top 50 after removing unavailable and bought items. Write, check, load.</li>
+<li>Switch the serving pointer to the new run ID.</li>
+</ol>
+<h3>5. Hard parts</h3>
+<ul>
+<li><b>Time:</b> 10 billion scores at 1M per second per machine is 10,000 seconds. On 10 machines: 17 minutes, plus preparation. Plan for failures.</li>
+<li><b>Join size:</b> joining 10 billion pairs to item features by shuffle would be very large. Broadcast the items: 500,000 × 200 features × 4 bytes = 400 MB. Load it once per machine, shared, not once per task.</li>
+<li><b>Availability changes after scoring:</b> filter again when serving.</li>
+<li><b>Training and serving:</b> the same feature code and as-of rule; log what was shown, its position and its features.</li>
+</ul>
+<h3>6–7. Trust and trade-offs</h3>
+<ul>
+<li>Idempotent by run ID. A failed run leaves yesterday's recommendations in place.</li>
+<li>Checks: coverage of users, items per user, score distribution, share of the single most recommended item.</li>
+<li>Roll out to 1% first; keep the previous run for rollback.</li>
+<li>Batch wastes work on users who do not return, and cannot use today's clicks. Next step: re-rank the stored 50 on request with the current session.</li>
+</ul>
+
+<h2>Timed practice</h2>
+<p>Set the timer, read one brief, and talk or draw. Open each hint only when stuck. Then mark yourself against the last section.</p>
+<div class="lab" id="lab-timer"></div>
+
+<h2>Case A: training data from event logs</h2>
+<p class="key">An app logs impressions, clicks and purchases, 2 billion events a day. Build the dataset that trains a click model every day. Offline results have been far better than live ones, and nobody knows why.</p>
+<details class="q"><summary>Hint 1: what to ask</summary><ul><li>Are impressions logged when sent, or when actually seen? Is there an ID linking an impression to its click?</li><li>How late can clicks be? How long is the label window?</li><li>Which features are used live, and are served values logged?</li><li>How fresh must training data be?</li></ul></details>
+<details class="q"><summary>Hint 2: size</summary><ul><li>2 billion / 86,400 ≈ 23,000 per second, perhaps 70,000 at peak.</li><li>At 100 bytes compressed, 200 GB a day. 30 days is 6 TB.</li><li>If 1.8 billion are impressions and 2% are clicked, 36 million are positives. Keeping 10% of negatives gives about 176 + 36 = 212 million examples a day.</li></ul></details>
+<details class="q"><summary>Hint 3: design</summary><ul><li>Grain: one row per impression. Clean and de-duplicate by impression_id.</li><li>Join clicks to impressions by impression_id within the window, for example 24 hours. Publish a day only once it has matured.</li><li>Sample negatives by a hash of impression_id <em>before</em> the feature join. Keep all positives, so this needs the click join first.</li><li>Features: served values from the log if possible; otherwise an as-of join on available time.</li><li>Split by time, with a gap. Evaluate on unsampled data.</li></ul></details>
+<details class="q"><summary>Hint 4: failure and the gap between offline and live</summary><ul><li>Suspects: label leakage, end-of-day features, duplicates across the split, sampled evaluation, unseen impressions, different null handling.</li><li>Test: take live requests, recompute their features offline and compare value by value.</li><li>Idempotent by date; write to a snapshot; record the snapshot with the model.</li><li>Checks: click rate by platform, match rate of clicks to impressions, feature nulls and age.</li><li>Skew: a join by impression_id is even. A join by user or item is not; automated visitors are hot keys.</li></ul></details>
+<details class="q"><summary>Follow-ups, and what a strong answer includes</summary><ul><li><b>Labels now take 30 days?</b> Train on an early signal and correct for delay, or keep a slower model. Compare them.</li><li><b>A new feature has no history?</b> Recompute it as of past times if the raw data exists. If not, log it first and wait.</li><li><b>A user asks for deletion?</b> Remove from raw, derived and snapshots; retrain on a schedule.</li><li><b>Strong:</b> states the grain and prediction time early; separates event and available time; proposes a test for the discrepancy rather than a guess; corrects for sampling; says what it would monitor.</li></ul></details>
+
+<h2>Case B: one hour became nine</h2>
+<p class="key">A daily job joins 3 TB of events with a 40 GB customer table and a 200 MB reference table, then aggregates by customer. It used to take 1 hour. Since Tuesday it takes 9, and the report is late. Nobody admits to changing anything.</p>
+<details class="q"><summary>Hint 1: what to ask</summary><ul><li>Can people use yesterday's report? Can we rerun a subset first?</li><li>Every run since Tuesday? Does a rerun of Monday's data take an hour now? This separates <b>data</b> from <b>environment and code</b>.</li><li>Input sizes, code and library versions, cluster settings, before and after.</li></ul></details>
+<details class="q"><summary>Hint 2: where the time is</summary><ul><li>For the slowest stage: wall time, longest task, total task time ÷ slots.</li><li>Expected scale: 3 TB / 128 MB ≈ 24,600 tasks. At 3 seconds each on 400 slots, about 3 minutes to scan. The time is not in reading, unless the layout changed.</li></ul></details>
+<details class="q"><summary>Hint 3: hypotheses and tests</summary><ul><li><b>Reference table grew</b> past a broadcast limit, so 3 TB is now shuffled. Test: compare plans.</li><li><b>Reference or customer table has duplicate keys</b>, multiplying rows. Test: rows per key; rows out ÷ rows in.</li><li><b>A default customer ID</b> appeared, such as 0. Test: top keys. One task dominates.</li><li><b>Small files</b> from an upstream change. Test: number of files and average size.</li><li><b>Fewer machines</b>, or unreliable ones. Test: executors granted and lost.</li></ul></details>
+<details class="q"><summary>Hint 4: fix and prevent</summary><ul><li>Plan change: trim columns, filter, then broadcast explicitly if it really fits; refresh statistics.</li><li>Duplicates: fix at source, block on a uniqueness check.</li><li>Hot default key: separate those rows; ask why they exist.</li><li>Aggregate events by customer before joining, so the large join handles one row per customer.</li><li>Prevent: alerts on run time, input size, maximum-to-median task, plan changes; a deadline with time to rerun.</li></ul></details>
+<details class="q"><summary>Follow-ups, and what a strong answer includes</summary><ul><li><b>Monday's data is also slow now?</b> Then it is code, plan or environment, not the new data.</li><li><b>You have 30 minutes before the deadline?</b> Publish yesterday's with a clear label, or the most important segment only.</li><li><b>Totals rose 4% on Tuesday as well?</b> Duplicates move up the list: slow <em>and</em> wrong is more urgent than slow.</li><li><b>Strong:</b> restores service first; splits causes with a cheap test; uses numbers; changes one thing; adds prevention.</li></ul></details>
+
+<h2>Case C: a daily feature must be fresh within a minute</h2>
+<p class="key">A model uses "number of views by this user in the last 24 hours", computed nightly. The team believes fresh values would help. Traffic is 50,000 events per second at peak, with 30 million users a day. The model answers in 100 ms.</p>
+<details class="q"><summary>Hint 1: what to ask</summary><ul><li>What is the evidence that fresh values help? Test offline: train with the value as of one minute, one hour and one day before.</li><li>Exactly 24 hours, or approximately? Can a count be slightly wrong?</li><li>What is the fallback when it is missing?</li></ul></details>
+<details class="q"><summary>Hint 2: size</summary><ul><li>Peak updates: up to 50,000 a second. Grouping updates per user for 10 seconds reduces writes for active users only.</li><li>State: hourly counts per user. 30 million users × 24 buckets × about 10 bytes ≈ 7 GB, if all were full; plus keys and overhead.</li><li>Reads: one per request, from a key-value store in a few milliseconds.</li></ul></details>
+<details class="q"><summary>Hint 3: design</summary><ul><li>Log keyed by user → stream processor → key-value store.</li><li>Keep a count per user per hour, and expire old ones. At read time, add the 24 latest. Use 5-minute buckets if hours are too coarse.</li><li>Write whole bucket totals, not "+1", so repeats are harmless.</li><li>De-duplicate by event_id for a limited time.</li><li>Log the served value with each prediction. Train on those.</li></ul></details>
+<details class="q"><summary>Hint 4: failure and migration</summary><ul><li>Late events: add to the correct old bucket while it is kept.</li><li>Job restart: restore the checkpoint and replay. Values are stale meanwhile, so return an age with the value.</li><li>Nightly batch recomputes from raw and compares. Investigate if it differs by more than an agreed amount.</li><li>Migration: run both, compare, backfill 24 hours, switch 1% of traffic.</li><li>Definitions differ between old and new: retrain the model, do not just swap the value.</li></ul></details>
+<details class="q"><summary>Follow-ups, and what a strong answer includes</summary><ul><li><b>Distinct products instead of views?</b> Sketch per bucket, merged at read. Consider the size per user.</li><li><b>One user sends 5,000 events a second?</b> Probably automated. Limit or filter it early.</li><li><b>The stream is down for an hour?</b> Serve the last value with its age; past a limit, use the nightly value or a default.</li><li><b>Offline test shows 0.1% gain?</b> Say it may not be worth the cost, and suggest hourly micro-batches.</li><li><b>Strong:</b> questions the need; bounds the state; makes writes idempotent; avoids training–serving skew; plans the migration.</li></ul></details>
+
+<h2>Case D: the number that fell quietly</h2>
+<p class="key">The shop's "daily product views" fell 6% over three weeks. Nobody noticed until a quarterly review. You suspect the pipeline. Find the cause, repair the history and stop it happening again.</p>
+<details class="q"><summary>Hint 1: real or not?</summary><ul><li>Compare with independent measures: active accounts, requests to the product page servers, support contacts, revenue.</li><li>Break down by platform, version, country, hour, category. Find where the fall is concentrated and when it began.</li><li>Gradual over three weeks suggests an app release spreading, rather than a one-day pipeline change.</li></ul></details>
+<details class="q"><summary>Hint 2: follow the rows</summary><ul><li>Count rows at each step, for one day before and one after: received, parsed, de-duplicated, joined, aggregated.</li><li>The step where the ratio changes is the suspect.</li><li>Candidates: schema change rejected to quarantine; a duplicate rule removing good rows; a longer offline delay, so more events are late and dropped; an inner join losing new products; a changed time zone.</li></ul></details>
+<details class="q"><summary>Hint 3: repair</summary><ul><li>Suppose version 9 sends events when the app next opens, so 6% arrive after the window that is reprocessed.</li><li>Raw data has them. Extend reprocessing from 2 days to 7 days, after measuring arrival times.</li><li>Backfill: choose the range by arrival delay, recompute into a new version, compare by platform, switch over.</li><li>Rebuild dependent tables, and check whether any model was trained on the affected period.</li><li>Tell users which figures changed and by how much.</li></ul></details>
+<details class="q"><summary>Hint 4: prevent</summary><ul><li>Monitor by app version: volume, views per session, arrival delay, share dropped as late, quarantine share.</li><li>Alert on slow change too: compare with several weeks ago, not only yesterday.</li><li>Reconcile with page server counts weekly.</li><li>A contract for events, with tests in the app's release process.</li></ul></details>
+<details class="q"><summary>Follow-ups, and what a strong answer includes</summary><ul><li><b>Raw data is kept for only 14 days?</b> The first week cannot be repaired exactly. Estimate it, label it as estimated, and review retention.</li><li><b>Someone asks to scale the old numbers up by 6%?</b> The loss varies by platform and day. A flat correction hides that.</li><li><b>It turns out to be real?</b> Say so, with the evidence for each step of the pipeline.</li><li><b>Strong:</b> tests reality first; narrows by segment, then step; keeps raw data; communicates; adds checks that would have caught a <em>slow</em> fall.</li></ul></details>
+<h2>Mark yourself</h2>
+<ul>
+<li>Did I ask what the output is for before designing?</li>
+<li>Did I use at least three numbers, and did one affect a decision?</li>
+<li>Did I state the grain of the output?</li>
+<li>Did I go deep on one hard part?</li>
+<li>Did I cover reruns, late data, checks and backfill without being asked?</li>
+<li>Did I give a recommendation <em>and</em> the alternative I rejected?</li>
+<li>Did I leave time to say what I would do next?</li>
+</ul>
+</section>
+
+<section class="mod" id="summary" data-title="Summary" data-min="0">
+<h1>Summary</h1>
+<h2>Numbers</h2>
+<div class="scroll"><table>
+<tr><th>Quantity</th><th>Value</th></tr>
+<tr><td>1 billion events a day</td><td>About 12,000 per second</td></tr>
+<tr><td>Partition size to aim for</td><td>100 to 200 MB</td></tr>
+<tr><td>File size to aim for</td><td>128 MB to 1 GB</td></tr>
+<tr><td>Tasks in a scan</td><td>Input size ÷ 128 MB</td></tr>
+<tr><td>Memory per task (Spark)</td><td>(heap − 300 MB) × 0.6 ÷ cores</td></tr>
+<tr><td>Ideal stage time</td><td>Total task time ÷ slots</td></tr>
+<tr><td>Shuffle sections</td><td>Map tasks × reduce tasks</td></tr>
+<tr><td>Broadcast network cost</td><td>Small side × executors</td></tr>
+<tr><td>Catch-up time</td><td>Backlog ÷ (capacity − arrival rate)</td></tr>
+<tr><td>Speed-up limit</td><td>1 / (q + (1 − q) / N)</td></tr>
+</table></div>
+<h2>If you see this, think of that</h2>
+<div class="scroll"><table>
+<tr><th>You see</th><th>Think of</th></tr>
+<tr><td>One slow task</td><td>Skew, then a bad machine</td></tr>
+<tr><td>Idle slots</td><td>Too few partitions, coalesce, unsplittable input</td></tr>
+<tr><td>More rows out than in</td><td>Duplicate keys</td></tr>
+<tr><td>Double totals after a rerun</td><td>Append without idempotency</td></tr>
+<tr><td>Missing recent data</td><td>Lateness, watermark, timezone</td></tr>
+<tr><td>Excellent offline, poor live</td><td>Leakage, training–serving skew</td></tr>
+<tr><td>Everything read for one key</td><td>No clustering, or a filter that cannot be pushed</td></tr>
+<tr><td>Averages that disagree</td><td>Average of averages, or different grain</td></tr>
+<tr><td>Job slower than its data growth</td><td>Spill, lost broadcast, many-to-many join</td></tr>
+</table></div>
+<h2>Which choice?</h2>
+<ul>
+<li><b>Batch or stream:</b> how soon does someone act?</li>
+<li><b>Join:</b> broadcast if one side fits; otherwise aggregate first, then sort-merge.</li>
+<li><b>Write:</b> overwrite a partition if you own the interval; merge if rows change; append only with de-duplication.</li>
+<li><b>Layout:</b> partition by date, cluster by the next most common filter.</li>
+<li><b>Features:</b> latest value <em>available</em> at prediction time.</li>
+<li><b>One machine or many:</b> one, until the size or deadline says otherwise.</li>
+</ul>
+<h2>Review cards</h2>
+<p>Answer aloud, then reveal. Cards you mark "Again" come back.</p>
+<div class="lab" id="lab-cards"></div>
+<h2>Further reading</h2>
+<ul>
+<li>Martin Kleppmann, <em>Designing Data-Intensive Applications</em>: storage, replication, batch and stream processing.</li>
+<li><a href="https://spark.apache.org/docs/latest/sql-performance-tuning.html">Spark SQL performance tuning guide</a></li>
+<li><a href="https://beam.apache.org/documentation/programming-guide/">Apache Beam programming guide</a>: windows, watermarks and triggers.</li>
+<li><a href="https://iceberg.apache.org/spec/">Apache Iceberg table specification</a></li>
+</ul>
+</section>
+</main>
+</div>
+<script src="sim.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
