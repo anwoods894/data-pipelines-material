@@ -60,6 +60,7 @@
 <tr><td><a href="#cheatsheet">What should I try first to speed up a pipeline?</a></td><td>Summary</td></tr>
 <tr><td><a href="#exchange">How do I minimise data exchange and shuffles?</a></td><td>4</td></tr>
 <tr><td><a href="#settings">Which settings matter, and how do they relate to the cluster?</a></td><td>3</td></tr>
+<tr><td><a href="#memory">How is memory used inside an executor?</a></td><td>3</td></tr>
 <tr><td><a href="#spill">What is spill to disk?</a></td><td>3</td></tr>
 <tr><td><a href="#persist">When should I use persist() or cache()?</a></td><td>3</td></tr>
 <tr><td><a href="#sparkui">How do I read the Spark UI?</a></td><td>5</td></tr>
@@ -681,21 +682,56 @@ reduce A: p1 → 3 + 1 = 4, 11:02          reduce B: p3 → 2, 09:12;  p8 → 4,
 <p class="predict"><b>Predict:</b> does the order of steps ever change the number of shuffles? Compare the presets "Window, repartition, count by user" and "Repartition, window, count by user".</p>
 <div class="lab" id="lab-stages"></div>
 
-<h2>Memory inside an executor</h2>
-<div class="scroll"><table>
-<tr><th>Region</th><th>Size</th><th>Used for</th></tr>
-<tr><td>Reserved</td><td>300 MB</td><td>The engine itself</td></tr>
-<tr><td>Unified memory</td><td>60% of the rest</td><td><dfn>Execution</dfn>: sorts, hash tables, shuffle buffers. <dfn>Storage</dfn>: cached data and broadcast tables. The two borrow from each other</td></tr>
-<tr><td>User memory</td><td>40% of the rest</td><td>Objects made by your own JVM code, and metadata</td></tr>
-<tr><td>Overhead</td><td>Outside the heap; by default 10% extra, at least 384 MB</td><td>Network buffers, native libraries and, unless configured separately, Python workers</td></tr>
-</table></div>
-<p>Here the <dfn>heap</dfn> is the memory managed by the Java virtual machine (JVM), the process Spark runs in.</p>
-<h3>By hand: memory per task</h3>
+<h2 id="memory">Memory inside an executor</h2>
+<h3>The basics</h3>
 <ul>
-<li>A 16 GB heap: (16,384 − 300) × 0.6 = 9,650 MB. With 4 cores, about <b>2,413 MB</b> per task. With 8 cores, 1,206 MB.</li>
-<li>Compressed data often grows 2 to 5 times in memory.</li>
-<li><dfn>Out of memory</dfn> (OOM) strikes work that cannot spill. A container <em>killed</em> by the cluster manager used too much outside the heap, often Python.</li>
+<li><dfn>Memory</dfn> (RAM) is where a computer holds data it is working on. It is fast but limited, and is emptied when the program ends. <dfn>Disk</dfn> is slower, larger and keeps its contents.</li>
+<li>An executor is a running program, so it has a fixed amount of memory. Think of a workshop: memory is the <b>workbench</b>, disk is the <b>shelves</b>, and each task is a <b>worker</b> sharing the bench. What does not fit on the bench must go on the shelves and be fetched back.</li>
+<li>Spark is written in languages that run inside the <dfn>Java virtual machine</dfn> (JVM). The memory the JVM manages is the <dfn>heap</dfn>. <code>spark.executor.memory</code> sets its size.</li>
+<li>When objects are no longer needed, the JVM finds and removes them: <dfn>garbage collection</dfn>. The fuller the heap, the more time this takes from tasks.</li>
+<li>The executor also needs some memory <em>outside</em> the heap, the <dfn>overhead</dfn>. Heap and overhead together are the <dfn>container</dfn>: the total the cluster manager allows.</li>
 </ul>
+<h3>How a 16 GB heap is divided</h3>
+<figure class="fig" style="margin-left:0;margin-right:0"><svg viewBox="0 0 640 250" role="img" aria-label="A container holds the overhead and the heap. The heap holds reserved, user and unified memory. Unified memory is split between execution and storage.">
+<g fill="none" stroke="var(--line)" stroke-width="1.5"><rect x="5" y="5" width="630" height="240" stroke="var(--muted)"/><rect x="15" y="35" width="470" height="200" stroke="var(--accent)"/><rect x="497" y="35" width="128" height="200"/></g>
+<g fill="var(--soft)"><rect x="25" y="62" width="75" height="163"/><rect x="110" y="62" width="125" height="163"/><rect x="245" y="92" width="112" height="133"/><rect x="363" y="92" width="112" height="133"/></g>
+<rect x="245" y="62" width="230" height="163" fill="none" stroke="var(--s1)"/>
+<g><text x="15" y="24" class="ink" font-weight="700">Container: 18,022 MB</text><text x="25" y="54" class="ink">Heap: 16,384 MB</text><text x="507" y="54" class="ink">Overhead</text><text x="507" y="74">1,638 MB</text><text x="507" y="104">Python workers</text><text x="507" y="124">network buffers</text><text x="507" y="144">native libraries</text>
+<text x="31" y="84" class="ink">Reserved</text><text x="31" y="104">300 MB</text><text x="31" y="130">Spark</text><text x="31" y="148">itself</text>
+<text x="118" y="84" class="ink">User memory</text><text x="118" y="104">6,434 MB</text><text x="118" y="130">your JVM</text><text x="118" y="148">objects</text>
+<text x="253" y="82" class="ink">Unified memory: 9,650 MB</text><text x="253" y="114" class="ink">Execution</text><text x="253" y="140">sorts</text><text x="253" y="158">hash tables</text><text x="253" y="176">shuffles</text><text x="371" y="114" class="ink">Storage</text><text x="371" y="140">persisted</text><text x="371" y="158">broadcast</text></g>
+</svg><figcaption>Unified memory is (16,384 − 300) × 0.6. User memory is the other 40%. Overhead is 10% of the heap. The line between execution and storage moves.</figcaption></figure>
+<div class="scroll"><table>
+<tr><th>Region</th><th>What is in it, for our example</th></tr>
+<tr><td><b>Execution</b></td><td>Short-lived working space of tasks: the running counts per category, rows being sorted, rows waiting to be written to a shuffle. Freed as the work ends</td></tr>
+<tr><td><b>Storage</b></td><td>Data kept for reuse: anything you persist, and the broadcast copy of <code>products</code></td></tr>
+<tr><td><b>User</b></td><td>Objects made by your own Java or Scala code. Ordinary DataFrame code uses little of it</td></tr>
+<tr><td><b>Overhead</b></td><td>Python workers run here, not in the heap, unless given their own limit. A pandas UDF's data is here</td></tr>
+</table></div>
+<h3>How execution and storage share</h3>
+<ul>
+<li>Either may use the whole 9,650 MB if the other is idle.</li>
+<li>If <b>execution needs space</b> that storage has borrowed, Spark <dfn>evicts</dfn> cached data: moves it to disk or drops it. It protects half of unified memory (4,825 MB) for storage.</li>
+<li>If <b>storage needs space</b> that execution is using, it waits or does without. Spark does not interrupt a running sort.</li>
+<li>So persisting a lot can leave tasks with as little as half.</li>
+</ul>
+<h3>How tasks share it</h3>
+<p>All tasks in an executor use the same memory. With N tasks running, each can take up to 1/N of what is available for execution. It is guaranteed at least half of that share before it must spill.</p>
+<div class="scroll"><table>
+<tr><th>Cores (tasks at once)</th><th>About, per task</th><th>With 4,825 MB of cached data</th></tr>
+<tr><td>4</td><td><b>2,413 MB</b></td><td>1,206 MB</td></tr>
+<tr><td>8</td><td>1,206 MB</td><td>603 MB</td></tr>
+</table></div>
+<p>More cores means more tasks at once but <b>less memory for each</b>. A 1 GB compressed partition often needs 2 to 5 GB once decoded, so if a task must hold all of it, for a sort say, it will not fit. A 128 MB one needs perhaps 0.4 GB and fits. A task that only filters does not hold its whole partition.</p>
+<h3>When memory runs out</h3>
+<div class="scroll"><table>
+<tr><th>What happens</th><th>Why</th><th>Result</th></tr>
+<tr><td>Cached data is evicted</td><td>Execution needs the space</td><td>Slower later; nothing fails</td></tr>
+<tr><td><b>Spill</b></td><td>A sort or aggregation is larger than its share</td><td>Slower; the task finishes</td></tr>
+<tr><td><b>Out of memory</b> (OOM) in the heap</td><td>Something that cannot spill does not fit, such as a join's hash table or one huge group</td><td>The task fails; the executor may die</td></tr>
+<tr><td><b>Container killed</b></td><td>Heap and overhead together exceed the limit, often from Python</td><td>The cluster manager ends the executor</td></tr>
+</table></div>
+<p>The last two need different fixes: an OOM in the heap concerns partitions, skew or <code>spark.executor.memory</code>. A killed container usually concerns Python or <code>spark.executor.memoryOverhead</code>. The driver has its own separate memory.</p>
 <h2 id="spill">Spill to disk</h2>
 <p class="key"><b>Spill</b> is when a task's working data exceeds its memory, so it writes part to the executor's local disk, frees the memory, and reads it back later.</p>
 <ul>
