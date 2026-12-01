@@ -68,8 +68,52 @@
 
 <section class="mod" id="volumes" data-title="Thinking in volumes" data-num="1" data-min="30">
 <h1>Thinking in volumes</h1>
-<p class="lede">A rough estimate, made in two minutes, rules out most bad designs. It does not need to be exact: within a factor of about three is enough.</p>
+<p class="lede">Before choosing how to build a pipeline, work out roughly how much data it must handle and how much machinery that needs.</p>
+<h2>What you are estimating</h2>
+<p>Someone describes a system in words: "we log every product view and want a daily report." You turn that into two kinds of number:</p>
+<ul>
+<li>The <dfn>load</dfn>: what the system must handle. How many rows, how fast they arrive, and how many bytes.</li>
+<li>The <dfn>resources</dfn>: what handling it takes. How much storage, memory, network, computing time and money.</li>
+</ul>
+<p>Each number exists to answer a design question:</p>
+<div class="scroll"><table>
+<tr><th>Estimate</th><th>Unit</th><th>Design question it answers</th></tr>
+<tr><td>Arrival rate, average and peak</td><td>Events per second, MB per second</td><td>Can one machine receive this? How much must it be split up?</td></tr>
+<tr><td>Data read by one run</td><td>GB or TB</td><td>One machine or a cluster? Is reading everything each time acceptable?</td></tr>
+<tr><td>Data kept</td><td>TB</td><td>What does storage cost? How long can we keep it?</td></tr>
+<tr><td>Data that must be in memory at once</td><td>GB</td><td>Does this table or lookup fit, or must it be divided?</td></tr>
+<tr><td>Work</td><td>Slot-seconds</td><td>How many machines meet the deadline, and at what cost?</td></tr>
+</table></div>
+<p>A <dfn>slot</dfn> here is one core doing one task. A <dfn>slot-second</dfn> is one slot working for one second.</p>
+<h2>The skill, and why it is useful</h2>
+<p class="key"><b>The skill:</b> go from a vague description to rough numbers in a few minutes, compare them with what machines can do, and say what that rules in or out.</p>
+<ul>
+<li><b>It chooses between designs.</b> The same words can describe 1 GB a day or 100 TB. The first needs a script; the second needs a cluster, careful layout and incremental work.</li>
+<li><b>It finds the hard part.</b> Often one number is near a limit and the rest are not. That is where design effort belongs.</li>
+<li><b>It prevents building too much.</b> Many systems described as "big data" fit on one machine.</li>
+<li><b>It catches impossible plans early</b>, before anyone builds them.</li>
+<li><b>It tells you when something is wrong.</b> If a job should take 3 minutes and takes 9 hours, the cause is not the amount of data (Module 5).</li>
+</ul>
+<h3>An example: one brief, two answers</h3>
+<p>"For each user, score every product each night and store the results." The rule is the same for both shops below. Each stored score takes about 12 bytes.</p>
+<div class="scroll"><table>
+<tr><th></th><th>Small shop</th><th>Large shop</th></tr>
+<tr><td>Users × products</td><td>100,000 × 1,000</td><td>50 million × 500,000</td></tr>
+<tr><td>Scores</td><td>100 million</td><td>25 trillion</td></tr>
+<tr><td>Time at 1 million per second</td><td>100 seconds</td><td>About 290 days</td></tr>
+<tr><td>Stored results</td><td>1.2 GB</td><td>300 TB a night</td></tr>
+<tr><td>Conclusion</td><td>Do it, on one machine</td><td>Change the design: choose about 500 likely products per user first, then score only those</td></tr>
+</table></div>
+<p>No detailed knowledge was needed. Two multiplications decided the design.</p>
+<h3>How accurate?</h3>
+<ul>
+<li>Aim for the right <dfn>order of magnitude</dfn>: is it 10, 100 or 1,000? Within a factor of about three is enough.</li>
+<li>Round inputs to easy numbers, and say what you assumed.</li>
+<li>Only refine a number if it is close to a limit, because only then could the decision change.</li>
+</ul>
+<p>The method has three parts: <b>estimate the load</b>, <b>compare it with typical limits</b>, then <b>decide</b>. The next section gives values for the first two.</p>
 <h2>Numbers to carry around</h2>
+<p>Use these to turn counts into rates and bytes:</p>
 <div class="scroll"><table>
 <tr><th>Quantity</th><th>Rough value</th></tr>
 <tr><td>Seconds in a day</td><td>86,400, or about 100,000</td></tr>
@@ -81,6 +125,7 @@
 <tr><td>Text events stored compressed in columns</td><td>5 to 10 times smaller</td></tr>
 <tr><td>Compressed columns decoded in memory</td><td>2 to 5 times larger</td></tr>
 </table></div>
+<p>Use these as the limits to compare with:</p>
 <div class="scroll"><table>
 <tr><th>Where the data is</th><th>Time to first byte</th><th>Throughput</th></tr>
 <tr><td>Memory</td><td>0.1 microseconds</td><td>Over 10 GB/s</td></tr>
@@ -95,16 +140,18 @@
 <li>Network speeds are quoted in <em>bits</em>. Divide by 8 for bytes: 10 Gbit/s is 1.25 GB/s.</li>
 </ul>
 
-<h2>The estimate, in five steps</h2>
+<h2>The estimate, step by step</h2>
+<p>Steps 1 to 3 give the load. Steps 4 and 5 give the resources. Step 6 is the reason for doing it.</p>
 <ol>
 <li><b>Rows:</b> people × actions per person per day.</li>
 <li><b>Rate:</b> rows ÷ 86,400, then multiply for the peak.</li>
 <li><b>Bytes:</b> rows × bytes per row, raw and compressed.</li>
-<li><b>Storage:</b> compressed bytes per day × days kept × copies you make.</li>
+<li><b>Storage:</b> compressed bytes per day × days kept (the <dfn>retention</dfn>) × copies you make.</li>
 <li><b>Work:</b> bytes ÷ throughput of one slot = slot-seconds. Divide by the time allowed to get slots.</li>
+<li><b>Decide:</b> compare each number with a limit, and say what follows. Which number is hardest to meet?</li>
 </ol>
-<p>A <dfn>slot</dfn> here is one core doing one task. <dfn>Retention</dfn> is how long data is kept.</p>
 <h3>By hand: the shop's clicks</h3>
+<p>The question: does a daily report on clicks need a cluster?</p>
 <ul>
 <li><b>Rows:</b> 10 million visitors a day × 20 views = <b>200 million</b>.</li>
 <li><b>Rate:</b> 200M / 86,400 ≈ <b>2,300 per second</b>. At 3 times, the peak is about 7,000.</li>
@@ -113,14 +160,16 @@
 <li><b>Work:</b> at 50 MB/s per slot, 20 GB is about 400 slot-seconds. One 16-core machine would need about 25 seconds for a simple scan.</li>
 </ul>
 <p class="key"><b>Conclusion:</b> one day needs no cluster. A year in one query is 365 × 400 = 146,000 slot-seconds, about 41 hours on one slot or 12 minutes on 200. The size of the <em>question</em> matters, not just the size of the table.</p>
-<h3>By hand: three machine learning sizes</h3>
+<h3>By hand: four machine learning sizes</h3>
+<p>The question for the first three is "does it fit in one machine's memory?" For the last it is "does it finish in one night?"</p>
 <ul>
-<li><b>Training table:</b> 100 million examples × 200 features × 4 bytes = <b>80 GB</b> uncompressed.</li>
+<li><b>Training table:</b> 100 million examples × 200 features × 4 bytes = <b>80 GB</b> uncompressed. Only on a large machine: read it in pieces, use fewer rows, or use several machines.</li>
 <li><b>Features served online:</b> 50 million users × 200 features × 4 bytes = <b>40 GB</b>, before keys, indexes and copies. It may fit in memory on a few machines.</li>
 <li><b>Embeddings</b> (lists of numbers representing items): 500,000 products × 256 numbers × 4 bytes = <b>512 MB</b>. It fits on one machine.</li>
 <li><b>Nightly scoring:</b> 50 million users × 500 candidate products = <b>25 billion scores</b>. At 1 million per second per machine, that is 25,000 seconds: 7 hours on one machine, or 21 minutes on 20.</li>
 </ul>
 <h2>Lab: size a pipeline</h2>
+<p>Start from the shop's values. For each change, say what decision it would alter: receiving the events, storing them, or scanning them in time.</p>
 <p class="predict"><b>Predict:</b> which one slider changes the number of slots needed most? Which changes only storage?</p>
 <div class="lab" id="lab-volume"></div>
 
