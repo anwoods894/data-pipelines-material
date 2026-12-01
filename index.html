@@ -61,6 +61,14 @@
 <tr><td><a href="#avro">Why is Avro slower than Parquet?</a></td><td>2</td></tr>
 <tr><td><a href="#readless">How do I read as little data as possible?</a></td><td>2</td></tr>
 <tr><td><a href="#partitions">What are table, Spark and shuffle partitions?</a></td><td>3</td></tr>
+<tr><td><a href="#mapreduce">What is MapReduce?</a></td><td>3</td></tr>
+<tr><td><a href="#cheatsheet">What should I try first to speed up a pipeline?</a></td><td>Summary</td></tr>
+<tr><td><a href="#exchange">How do I minimise data exchange and shuffles?</a></td><td>4</td></tr>
+<tr><td><a href="#settings">Which settings matter, and how do they relate to the cluster?</a></td><td>3</td></tr>
+<tr><td><a href="#spill">What is spill to disk?</a></td><td>3</td></tr>
+<tr><td><a href="#persist">When should I use persist() or cache()?</a></td><td>3</td></tr>
+<tr><td><a href="#sparkui">How do I read the Spark UI?</a></td><td>5</td></tr>
+<tr><td><a href="#explain">How do I read explain() output?</a></td><td>5</td></tr>
 </table></div>
 <h2>What it covers</h2>
 <div class="scroll"><table>
@@ -688,7 +696,7 @@ commit                                 current → v2   (one small atomic change
 <div class="then"><b>And without one?</b> Write to a new versioned path, check it, then switch a pointer such as a view or a catalogue entry.</div></details>
 </section>
 
-<section class="mod" id="jobs" data-title="How a distributed job runs" data-num="3" data-min="110">
+<section class="mod" id="jobs" data-title="How a distributed job runs" data-num="3" data-min="150">
 <h1>How a distributed job runs</h1>
 <p class="lede">You write a few lines. The engine turns them into a plan, the plan into stages, and the stages into thousands of tasks.</p>
 <h2>Goal of this module</h2>
@@ -706,7 +714,11 @@ commit                                 current → v2   (one small atomic change
 <li>Describe what happens when an action follows an aggregation.</li>
 <li>Tell table, Spark and shuffle partitions apart.</li>
 <li>Count the stages and tasks that a query will create.</li>
+<li>Explain MapReduce, and how Spark differs.</li>
 <li>Estimate memory per task and say when it will run short.</li>
+<li>Explain spill, and the order in which to fix it.</li>
+<li>Choose partition sizes and executor settings from a cluster's size.</li>
+<li>Decide when to persist, at which level, and where in the code.</li>
 <li>Explain what happens when a machine is lost.</li>
 <li>Say why code in Python can be fast or slow.</li>
 </ul>
@@ -759,6 +771,54 @@ add           Toys 2 + 1 = 3                     Books 1 + 2 = 3</pre>
 <li>Only 4 small rows moved, not 8. Counting first made the movement smaller.</li>
 </ul>
 <p>The rest of this module explains who does each step, when, and with what memory.</p>
+<h2 id="mapreduce">MapReduce: the idea underneath</h2>
+<p>The eight-row job had three parts: work on each piece alone, move rows so equal keys meet, then combine. That pattern is <dfn>MapReduce</dfn>. The name means two things:</p>
+<ul>
+<li>a <b>way of writing</b> a calculation over more data than one machine can hold, and</li>
+<li>the <b>systems</b> that run it, described by Google in 2004 and made widely available by Hadoop.</li>
+</ul>
+<h3>The programmer writes two functions</h3>
+<pre>map(record)          →  zero or more (key, value) pairs
+reduce(key, values)  →  a result for that key</pre>
+<p>The system does everything else: divides the input, runs the functions on many machines, moves the pairs, and repeats work after failures. Counting mobile views per category:</p>
+<pre>map(click):                                  reduce(category, values):
+    if click.device == "mobile":                 emit (category, sum(values))
+        emit (category_of(click), 1)</pre>
+<h3>Step by step</h3>
+<ol>
+<li><b>Split.</b> Divide the input into pieces of, say, 128 MB. One map task each.</li>
+<li><b>Map.</b> Each task calls map on each of its records. Tasks do not communicate.</li>
+<li><b>Combine</b> (optional). Before sending, add up the values for equal keys within the task. This is partial aggregation.</li>
+<li><b>Shuffle and sort.</b> Each pair goes to reduce task number hash(key) mod R, where R is the number of reduce tasks. Each reduce task sorts what it receives by key.</li>
+<li><b>Reduce.</b> Call reduce once per key, with all its values.</li>
+<li><b>Write</b> the results to shared storage.</li>
+</ol>
+<pre>map task 1     (Toys,1) (Books,1) (Toys,1)   combine →  (Toys,2) (Books,1)
+map task 2     (Books,1) (Toys,1) (Books,1)  combine →  (Books,2) (Toys,1)
+shuffle        Toys: [2, 1]        Books: [1, 2]
+reduce         Toys: 3             Books: 3</pre>
+<h3>Why it works at scale</h3>
+<ul>
+<li>Map tasks are independent, so more machines means more run at once.</li>
+<li>A failed task can simply be run again, because it has fixed input and no contact with the others.</li>
+<li>Only the shuffle needs communication, so that is the part to make small.</li>
+<li>Reduce tasks are independent <em>per key</em>. A key with most of the values defeats this: skew.</li>
+</ul>
+<h3>MapReduce and Spark</h3>
+<div class="scroll"><table>
+<tr><th></th><th>Hadoop MapReduce</th><th>Spark</th></tr>
+<tr><td>Shape of a program</td><td>One map and one reduce. Anything longer is a chain of separate jobs</td><td>Any graph of steps in one job</td></tr>
+<tr><td>Between jobs or stages</td><td>Each job writes its result to shared storage, with copies, and the next reads it back</td><td>Narrow steps flow together. Shuffles use local disk. Only final results go to shared storage</td></tr>
+<tr><td>Reusing a dataset</td><td>Read it again</td><td>Can keep it in memory</td></tr>
+<tr><td>Starting tasks</td><td>Traditionally a new process per task</td><td>Threads in executors that are already running</td></tr>
+<tr><td>Choosing a plan</td><td>The programmer does it</td><td>An optimiser does it, for DataFrames and SQL</td></tr>
+<tr><td>Recovery</td><td>Rerun tasks from stored input</td><td>Recompute lost partitions from lineage</td></tr>
+</table></div>
+<ul>
+<li>"Spark is faster because it is in memory" is only part of it. Spark also writes shuffle data to disk. Much of the gain is from avoiding repeated writes to shared storage, joining steps together, and better plans.</li>
+<li>The words remain. In Spark, the <b>map side</b> of a shuffle is the stage that writes it and the <b>reduce side</b> is the stage that reads it. A stage in the middle is both.</li>
+<li>Any groupBy in Spark can be read as map, combine, shuffle, reduce. A chain of wide operations is a chain of these.</li>
+</ul>
 <h2>Nothing happens until an action</h2>
 <ul>
 <li>A <dfn>transformation</dfn> describes a new dataset: <code>where</code>, <code>join</code>, <code>groupBy</code>, <code>select</code>. It does no work on the data.</li>
@@ -907,7 +967,7 @@ add           Toys 2 + 1 = 3                     Books 1 + 2 = 3</pre>
 <ul>
 <li>The date filter became a choice of folder. It no longer costs anything per row.</li>
 <li>The columns were worked out backwards: the count needs category; the join needs product_id; the filter needs device. Nothing needs the other six.</li>
-<li>The optimiser may only make changes that cannot alter the result. It cannot move a filter past your UDF, because it does not know what the UDF does.</li>
+<li>The optimiser may only make changes that cannot alter the result. It cannot give the file reader a filter that uses your UDF, because it does not know what the UDF does. A plain filter on another column can still move.</li>
 </ul>
 <h3>What generated code looks like</h3>
 <p>Without code generation, each operator asks the one below for its next row through a general-purpose call, and does this for every row. With it, the filter, join and partial count become one loop, roughly:</p>
@@ -1048,6 +1108,40 @@ reduce task B: p3 → 2 + 5 = 7, max 10:15;   p8 → 4 + 1 = 5, max 10:59</pre>
 <li><b>Some structures must fit.</b> A broadcast table, the hash table of a shuffled hash join, a group gathered into one list or one very large row can cause an <dfn>out-of-memory error</dfn> (OOM).</li>
 <li><b>Killed by the cluster manager</b> is different from a Java OOM. The whole process used more than its container allows, often because of Python memory.</li>
 </ul>
+<h2 id="spill">What spill to disk is</h2>
+<p class="key"><b>In one sentence:</b> when a task's working data is larger than the memory it can get, it writes part of that data to the executor's local disk, frees the memory, and reads the data back later.</p>
+<h3>What can spill</h3>
+<div class="scroll"><table>
+<tr><th>Work</th><th>What it holds</th><th>Can it spill?</th></tr>
+<tr><td>Sort (for sort-merge joins, orderBy, windows)</td><td>Rows being sorted</td><td>Yes</td></tr>
+<tr><td>Aggregation</td><td>One entry per key</td><td>Usually. It switches to sorting</td></tr>
+<tr><td>Writing a shuffle</td><td>Rows arranged by target</td><td>Yes</td></tr>
+<tr><td>Window</td><td>Rows of the current group</td><td>Usually</td></tr>
+<tr><td>Hash table of a broadcast or shuffled hash join</td><td>The whole build side</td><td>Generally no: it must fit</td></tr>
+<tr><td>collect_list for one key; a pandas group</td><td>One very large value or table</td><td>No: each must fit</td></tr>
+</table></div>
+<h3>Three things it is not</h3>
+<ul>
+<li><b>Not shuffle files.</b> A shuffle always writes files to disk, even with plenty of memory. Spill is extra, and only happens when memory is short.</li>
+<li><b>Not cached data on disk.</b> That is a choice you made about storage.</li>
+<li><b>Not a failure.</b> The result is correct. But the data is written, compressed, read and merged again, so the task often takes two or more times as long. If the local disk fills, the task <em>does</em> fail.</li>
+</ul>
+<h3>Reading the two spill numbers</h3>
+<ul>
+<li><b>Spill (memory):</b> the size of the spilled data as it was in memory.</li>
+<li><b>Spill (disk):</b> the size of the same data as written: serialised and compressed, so usually several times smaller.</li>
+<li>They are two measures of the same data. Do not add them.</li>
+</ul>
+<h3>What to do, in order</h3>
+<ol>
+<li><b>Look at which tasks spill.</b> One or a few: skew, so fix the key. All of them: partitions are too large.</li>
+<li><b>Carry less.</b> Drop columns and rows before the wide step. Avoid expanding arrays early.</li>
+<li><b>Use more partitions,</b> so each task holds less: raise <code>spark.sql.shuffle.partitions</code>. For input stages, lower <code>maxPartitionBytes</code>.</li>
+<li><b>Give each task more memory:</b> fewer cores per executor, or more memory.</li>
+<li><b>Release cached data</b> that is competing for memory.</li>
+<li><b>Accept it,</b> if the job meets its deadline. A small spill is not worth much effort. Fast local disks help.</li>
+</ol>
+<p><b>By hand:</b> 300 GB shuffled into 200 partitions is 1.5 GB each, perhaps 4.5 GB in memory. With 2 GB per task, all spill. To need under 2 GB: 300 × 3 / 2 = <b>450 partitions</b> at least. With room to spare, 1,000 gives 0.3 GB each, about 0.9 GB in memory.</p>
 <h3>Step by step: spilling during a sort</h3>
 <p>Suppose a task must sort 5 GB but has 1 GB of memory.</p>
 <ol>
@@ -1081,6 +1175,67 @@ reduce task B: p3 → 2 + 5 = 7, max 10:15;   p8 → 4 + 1 = 5, max 10:59</pre>
 <li>Call <code>unpersist()</code> when finished.</li>
 </ul>
 
+<h3 id="persist">cache() and persist()</h3>
+<p><code>persist(level)</code> says where to keep the result. <code>cache()</code> is persist with the default level. For DataFrames, that is memory, then disk for what does not fit.</p>
+<div class="scroll"><table>
+<tr><th>Level</th><th>Keeps partitions</th><th>If memory is short</th><th>Use</th></tr>
+<tr><td>MEMORY_AND_DISK</td><td>In memory</td><td>Writes to local disk</td><td>The usual choice</td></tr>
+<tr><td>MEMORY_ONLY</td><td>In memory</td><td>Drops them; recomputes when needed</td><td>When recomputing is cheaper than reading disk</td></tr>
+<tr><td>DISK_ONLY</td><td>On local disk</td><td>Not affected</td><td>Expensive to compute, large, and memory is needed elsewhere</td></tr>
+<tr><td>The same with _2</td><td>On two executors</td><td></td><td>When losing one executor would cost a lot of recomputing</td></tr>
+</table></div>
+<ul>
+<li>DataFrames are kept in a compressed columnar form in executor memory. That is the storage part of unified memory.</li>
+<li>When execution needs the space, cached partitions are evicted, least recently used first, down to a protected share (half by default).</li>
+<li>Both calls are lazy. They mark the DataFrame; the first action that computes a partition fills it.</li>
+</ul>
+<h3>Should this be persisted?</h3>
+<p>Say yes only if all four are true:</p>
+<ol>
+<li>It is used <b>more than once</b>, by several actions or several branches of one query.</li>
+<li>It is <b>expensive</b> to make: a shuffle, a large scan, a slow UDF.</li>
+<li>It is <b>small enough</b>, usually because it comes after filters and aggregation.</li>
+<li>Reading it back is <b>faster than making it again</b>. Keeping a plain Parquet scan rarely is.</li>
+</ol>
+<h3>By hand: is it worth it?</h3>
+<p>Making the result takes 10 minutes; storing it adds 1.5; reading it back takes 0.5.</p>
+<div class="scroll"><table>
+<tr><th>Uses</th><th>Without persist</th><th>With persist</th></tr>
+<tr><td>1</td><td>10 min</td><td>10 + 1.5 = <b>11.5 min: worse</b></td></tr>
+<tr><td>2</td><td>20 min</td><td>11.5 + 0.5 = 12 min</td></tr>
+<tr><td>4</td><td>40 min</td><td>11.5 + 3 × 0.5 = 13 min</td></tr>
+</table></div>
+<h3>A good pattern</h3>
+<pre>from pyspark import StorageLevel
+
+features = (clicks
+    .where("event_date &gt;= '2026-02-01'")          # reduce first
+    .select("user_id", "product_id", "event_time")
+    .groupBy("user_id").agg(...))                  # expensive step
+features.persist(StorageLevel.MEMORY_AND_DISK)     # after it, before the branches
+
+features.where("is_train").write.parquet(train)    # action 1 fills it
+features.where("NOT is_train").write.parquet(test) # action 2 uses it
+
+features.unpersist()                               # give the memory back</pre>
+<h3>Common mistakes</h3>
+<ul>
+<li><b>Persisting everything.</b> It fills memory, causes spill and evicts what mattered.</li>
+<li><b>Persisting before filters and selects.</b> You keep rows and columns nobody needs, and later filters cannot reach the files.</li>
+<li><b>Persisting after the branch,</b> so that each branch makes its own.</li>
+<li><b>Adding a count() just to fill it.</b> Often unnecessary: the first real action does. It is useful when later timings must not include it.</li>
+<li><b>Filling it with show() or take().</b> They may compute only a few partitions.</li>
+<li><b>Never calling unpersist()</b> in a loop, so each round's data stays.</li>
+<li><b>Expecting it to survive.</b> It ends with the application, and an executor's loss takes its share. It is not a backup.</li>
+<li><b>Forgetting that it freezes the data.</b> Files changed by another program after filling are not seen.</li>
+</ul>
+<div class="scroll"><table>
+<tr><th>Need</th><th>Use</th></tr>
+<tr><td>Reuse within one application</td><td>persist</td></tr>
+<tr><td>Reuse by other jobs, or after a failure</td><td>Write a table</td></tr>
+<tr><td>Cut a very long plan, as in loops</td><td>checkpoint, which stores the data and drops the history</td></tr>
+<tr><td>Copy a small table to every executor for a join</td><td>broadcast. It is not a cache</td></tr>
+</table></div>
 <h3>Step by step: what cache() changes</h3>
 <pre>base = spark.read.parquet(...).where(...).join(...)     # nothing runs
 base.cache()                                            # still nothing runs
@@ -1092,6 +1247,75 @@ base.groupBy("device").count().show()     # action 3: the same</pre>
 <li>Action 1 must touch every row to fill the cache. <code>show()</code> would fill only the partitions it needed.</li>
 <li>Suppose one executor is lost. Its cached partitions are gone; the next action recomputes just those.</li>
 </ul>
+<h2 id="settings">Settings, and how they relate to the cluster</h2>
+<p>Most sizing is one chain of reasoning: machines give executors; executors give slots and memory per task; those decide how large and how many the partitions should be.</p>
+<div class="eq">slots = executors × cores per executor</div>
+<div class="eq">memory per task ≈ ( heap − 300 MB ) × 0.6 / cores per executor</div>
+<div class="eq">partitions ≈ data size / target partition size, and at least the number of slots</div>
+<h3>The settings that matter most</h3>
+<div class="scroll"><table>
+<tr><th>Setting</th><th>Default</th><th>Controls</th><th>Relate it to</th></tr>
+<tr><td><code>spark.executor.instances</code></td><td>Depends on the platform</td><td>Number of executors</td><td>Machines × executors per machine</td></tr>
+<tr><td><code>spark.executor.cores</code></td><td>Depends on the platform</td><td>Slots per executor</td><td>Often 4 or 5. Cores on the machine, after leaving some for the system</td></tr>
+<tr><td><code>spark.executor.memory</code></td><td>1 GB</td><td>JVM heap</td><td>Cores × memory each task needs</td></tr>
+<tr><td><code>spark.executor.memoryOverhead</code></td><td>10%, at least 384 MB</td><td>Memory outside the heap</td><td>Raise for Python and native libraries</td></tr>
+<tr><td><code>spark.driver.memory</code></td><td>1 GB</td><td>Driver heap</td><td>Broadcast tables, collected results, number of tasks and files</td></tr>
+<tr><td><code>spark.dynamicAllocation.enabled</code></td><td>false, though platforms often change it</td><td>Adds and removes executors</td><td>Useful when stages vary. Shuffle files must survive removal</td></tr>
+<tr><td><code>spark.sql.files.maxPartitionBytes</code></td><td>128 MB</td><td>Largest input partition</td><td>Memory per task, row group size</td></tr>
+<tr><td><code>spark.sql.files.openCostInBytes</code></td><td>4 MB</td><td>Assumed cost of opening a file, as bytes</td><td>How many small files are packed together</td></tr>
+<tr><td><code>spark.sql.shuffle.partitions</code></td><td>200</td><td>Tasks after a shuffle</td><td>Shuffle size, slots</td></tr>
+<tr><td><code>spark.sql.adaptive.enabled</code></td><td>true</td><td>Changing plans while running</td><td>Leave on</td></tr>
+<tr><td><code>spark.sql.adaptive.advisoryPartitionSizeInBytes</code></td><td>64 MB</td><td>Target when merging or splitting shuffle partitions</td><td>Memory per task. See the note below</td></tr>
+<tr><td><code>spark.sql.autoBroadcastJoinThreshold</code></td><td>10 MB</td><td>Largest estimated table to broadcast</td><td>Executor and driver memory</td></tr>
+<tr><td><code>spark.memory.fraction</code></td><td>0.6</td><td>Share of heap for execution and storage</td><td>Rarely worth changing</td></tr>
+<tr><td><code>spark.speculation</code></td><td>false</td><td>Second copies of slow tasks</td><td>Unreliable machines, not skew</td></tr>
+</table></div>
+<ul>
+<li>Executor size and memory are fixed when the application starts. <code>spark.sql.*</code> settings can usually change between queries.</li>
+<li>A setting not listed here is rarely the first thing to change.</li>
+</ul>
+<h3>maxPartitionBytes in detail</h3>
+<ul>
+<li>It is an <b>upper limit</b>. As shown above, Spark uses less when total size ÷ slots is smaller, so that small inputs still use all the slots.</li>
+<li>It counts <b>bytes in the file</b>, compressed and with every column.</li>
+<li><b>Raise it</b> (256 to 512 MB) when tasks are very short: few columns read, strong filters, very many partitions.</li>
+<li><b>Lower it</b> (32 to 64 MB) when each task does a lot: rows expand, arrays are exploded, a slow UDF or a model runs, or tasks spill in the <em>input</em> stage.</li>
+<li>Below the row group size it does little, because a row group is not divided.</li>
+<li>It has no effect after a shuffle. That is the shuffle partition count.</li>
+</ul>
+<h3>By hand: from machines to settings</h3>
+<p>10 machines, each with 16 cores and 64 GB. The job reads 600 GB and shuffles 300 GB.</p>
+<ol>
+<li><b>Leave room</b> for the operating system: 1 core and 8 GB. That leaves 15 cores and 56 GB on each machine.</li>
+<li><b>Executors:</b> 5 cores each, so 3 per machine, 30 in all. <b>150 slots.</b></li>
+<li><b>Memory:</b> 56 / 3 = 18.7 GB each, shared by heap and overhead. With 10% overhead: heap <b>about 16.5 GB</b>, overhead about 1.7 GB.</li>
+<li><b>Per task:</b> (16,896 − 300) × 0.6 / 5 ≈ <b>1,990 MB</b>.</li>
+<li><b>Largest safe partition,</b> if data triples in memory: 1,990 / 3 ≈ 660 MB. So 128 MB has plenty of room.</li>
+<li><b>Input:</b> 600 × 1,024 / 128 = <b>4,800 tasks</b>. 4,800 / 150 = 32 waves.</li>
+<li><b>Shuffle:</b> 300 × 1,024 / 128 = <b>2,400 partitions</b>, 16 waves. It is also a whole multiple of 150, so the last wave is full.</li>
+<li><b>Broadcast:</b> each executor can spare perhaps 2 GB, so a table that arrives as about 700 MB and triples in memory is the most it could take. Far smaller is wiser, as the driver must hold it too.</li>
+</ol>
+<p>The driver also needs a place: reserve part of one machine, so in practice there will be 29 executors.</p>
+<h3>If one thing changes</h3>
+<div class="scroll"><table>
+<tr><th>Change</th><th>What follows</th></tr>
+<tr><td>Twice the machines</td><td>300 slots. Check that every stage has at least 300 partitions. Shuffle partitions may stay at 2,400: still 8 waves</td></tr>
+<tr><td>Twice the data</td><td>Twice the partitions, the same size. Not the same number at twice the size</td></tr>
+<tr><td>10 cores per executor, the same memory</td><td>Memory per task halves. Partitions may now spill</td></tr>
+<tr><td>Executors with 1 core each</td><td>Every executor needs its own copy of each broadcast table, and 150 overheads</td></tr>
+<tr><td>One giant executor per machine</td><td>Fewer broadcast copies. Long garbage collection, and more lost when one dies</td></tr>
+<tr><td>Much Python</td><td>More overhead memory, and perhaps fewer cores, since each core runs a Python worker</td></tr>
+</table></div>
+<h3>A note on adaptive merging</h3>
+<p>By default, <code>spark.sql.adaptive.coalescePartitions.parallelismFirst</code> is true. Spark then tries to keep all the slots busy, and may leave partitions much smaller than 64 MB, down to about 1 MB. On a large cluster with a small shuffle, that means many small tasks and files. Setting it to false makes it aim for the advisory size.</p>
+<h3>The order to adjust in</h3>
+<ol>
+<li>Improve the query and the layout first: no setting beats reading less.</li>
+<li>Partition counts: input, then shuffle.</li>
+<li>Broadcast decisions.</li>
+<li>Cores and memory per executor.</li>
+<li>More machines, once the existing slots are busy.</li>
+</ol>
 <h2>What Python costs</h2>
 <ul>
 <li>DataFrame code in Python only <em>describes</em> the plan. The JVM does the work, so it normally runs about as fast as the same code in Scala or SQL.</li>
@@ -1168,6 +1392,14 @@ base.groupBy("device").count().show()     # action 3: the same</pre>
 <p>These are approximate matches. Flink, for example, keeps its tasks running permanently in streaming mode.</p>
 
 <h2>Check yourself</h2>
+<details class="q"><summary>Explain MapReduce in a minute, and why Spark is usually faster.</summary>
+<ul><li>Map turns each record into key-value pairs, independently. The system moves pairs so equal keys meet. Reduce combines the values of each key.</li><li>It scales because map tasks, and reduce tasks for different keys, are independent, and failed tasks can be rerun.</li><li>Spark joins many steps into one graph, avoids writing to shared storage between them, keeps processes running, can keep data in memory, and optimises the plan.</li></ul>
+<div class="then"><b>And does Spark avoid disk?</b> No. Shuffles write to local disk, and tasks spill when memory is short.</div></details>
+<details class="q"><summary>You have 20 machines with 16 cores and 64 GB. How do you choose settings for a 2 TB input and 1 TB shuffle?</summary>
+<ul><li>15 usable cores each: 3 executors of 5 cores, so 60 executors and 300 slots.</li><li>About 16.5 GB heap each, so about 2 GB per task.</li><li>Input: 2 TB / 128 MB ≈ 16,400 tasks, 55 waves. If tasks are very short, raise maxPartitionBytes to 256 MB.</li><li>Shuffle: 1 TB / 128 MB ≈ 8,200 partitions, 28 waves. That is many sections (16,400 × 8,200 ≈ 134 million), so 256 MB input and 250 MB shuffle partitions may be better: about 8,200 × 4,200 ≈ 34 million.</li></ul>
+<div class="then"><b>And if tasks spill?</b> First carry fewer columns, then more partitions, then fewer cores per executor.<br><b>And if a stage has 100 partitions?</b> 200 slots are idle in it, whatever the cluster size.</div></details>
+<details class="q"><summary>Where would you put persist() in a job that filters, joins, aggregates and then writes three outputs?</summary><p>After the last expensive shared step, once unneeded columns are dropped, and before the three branches. Memory and disk level; unpersist after the third write. If the three outputs are needed by other jobs or must survive a failure, store a table instead.</p>
+<div class="then"><b>And if the shared result is 2 TB?</b> It will not fit in memory, and reading it from disk may cost as much as a Parquet table. Write the table.</div></details>
 <details class="q"><summary>You run groupBy(...).count(), and then show(). What happens?</summary>
 <ul><li>groupBy and count only extend the plan. show is the action.</li><li>Map tasks scan and keep a partial count per key, then write shuffle files by hash of the key.</li><li>Final tasks fetch, add the partial counts, and return up to 20 rows to the driver.</li><li>Although 20 rows are shown, all the input is read.</li></ul>
 <div class="then"><b>And if there are a billion distinct keys?</b> Partial counting saves little, the hash tables may spill, and the shuffle is large. Raise the shuffle partitions.<br><b>And if you call show() twice?</b> Everything runs twice, unless cached.</div></details>
@@ -1189,7 +1421,7 @@ base.groupBy("device").count().show()     # action 3: the same</pre>
 <div class="then"><b>And if it is used by five actions?</b> Compare the cost of computing it once and storing it with five recomputations. If the job is long, a durable table may be better than a cache.</div></details>
 </section>
 
-<section class="mod" id="shuffles" data-title="Shuffles, joins and skew" data-num="4" data-min="95">
+<section class="mod" id="shuffles" data-title="Shuffles, joins and skew" data-num="4" data-min="110">
 <h1>Shuffles, joins and skew</h1>
 <p class="lede">Moving data is usually the most expensive thing a distributed job does. Moving it unevenly is the most common reason the last task never seems to finish.</p>
 <h2>Goal of this module</h2>
@@ -1204,6 +1436,7 @@ base.groupBy("device").count().show()     # action 3: the same</pre>
 <h3>By the end you can</h3>
 <ul>
 <li>Describe what happens when an action follows a join.</li>
+<li>Find shuffles that can be removed, and shrink the rest.</li>
 <li>Choose a join method from sizes and memory.</li>
 <li>Choose a number of partitions by calculation.</li>
 <li>Find a hot key, and choose a fix that does not change the answer.</li>
@@ -1274,10 +1507,10 @@ reduce 2 fetches section 2 of both:   c4             → all the c rows</pre>
 <li><b>Decompress and combine:</b> the reduce side turns bytes back into rows, then builds hash tables or sorts. If 26 MB becomes 100 MB in memory, it fits; at 100 times the data, it would spill.</li>
 </ol>
 <p>Every row is handled four times before its real processing. That is why moving fewer rows usually beats any setting.</p>
-<h2>Shuffle less</h2>
+<h2>Shuffle less: an overview</h2>
 <div class="scroll"><table>
 <tr><th>Method</th><th>Why it works</th></tr>
-<tr><td>Filter and select before the wide step</td><td>Fewer rows and narrower rows move. The optimiser does much of this, but not through UDFs or caches</td></tr>
+<tr><td>Filter and select before the wide step</td><td>Fewer rows and narrower rows move. The optimiser does much of this, but not for filters that use a UDF, or through a cache</td></tr>
 <tr><td>Aggregate before joining</td><td>The join handles one row per key instead of many</td></tr>
 <tr><td>Broadcast the small side</td><td>The large side does not move</td></tr>
 <tr><td>Use the same key in successive steps</td><td>One arrangement serves a join, a groupBy and a window</td></tr>
@@ -1285,6 +1518,68 @@ reduce 2 fetches section 2 of both:   c4             → all the c rows</pre>
 <tr><td>Use an approximate answer</td><td>A small summary moves instead of the data</td></tr>
 </table></div>
 
+<h2 id="exchange">Minimising data exchange and shuffles</h2>
+<p>There are two separate aims. <b>Fewer shuffles</b> means fewer barriers where everyone waits. <b>Less data exchanged</b> means less to serialise, write and send. One shuffle of 1 TB is worse than five of 10 MB, so look at bytes first.</p>
+<h3>Every way data moves</h3>
+<div class="scroll"><table>
+<tr><th>Movement</th><th>Caused by</th><th>Amount</th></tr>
+<tr><td>Executor to executor: shuffle</td><td>groupBy, join, distinct, window, sort, repartition</td><td>The rows after partial aggregation</td></tr>
+<tr><td>Driver to executors: broadcast</td><td>Broadcast joins and variables</td><td>Table size × executors</td></tr>
+<tr><td>Executors to driver</td><td>collect, toPandas, building a broadcast</td><td>The whole result</td></tr>
+<tr><td>JVM to Python and back</td><td>UDFs. Same machine, but still converted and copied</td><td>The columns used by the UDF</td></tr>
+<tr><td>Storage to executors</td><td>Scans</td><td>What layout and pushdown leave (Module 2)</td></tr>
+</table></div>
+<h3>Remove shuffles</h3>
+<ol>
+<li><b>Broadcast</b> small sides of joins: removes two.</li>
+<li><b>Reuse one arrangement.</b> Use the same key for successive steps. Rows hashed by user_id can also be grouped by (user_id, category): equal pairs have equal users, so they are already together.</li>
+<li><b>Drop unneeded steps:</b> global sorts before a write, distinct on data that is already unique, repartition before a groupBy.</li>
+<li><b>Use top-N</b> rather than a full sort.</li>
+<li><b>Combine aggregations.</b> Two groupBys on the same key become one with two aggregates. Several filtered counts become one pass with conditional sums.</li>
+<li><b>Use one window specification</b> for several window functions.</li>
+<li><b>Bucket</b> tables that are often joined on the same key.</li>
+<li><b>Choose narrow alternatives:</b> coalesce instead of repartition, if the uneven result is acceptable.</li>
+</ol>
+<h3>Make the remaining shuffles smaller</h3>
+<ol>
+<li><b>Fewer rows:</b> filter early. Aggregate before joining.</li>
+<li><b>Fewer columns:</b> select what is needed before the wide step. Join wide text back at the end, if needed.</li>
+<li><b>Smaller values:</b> an 8-byte number instead of a 36-character text ID.</li>
+<li><b>Drop rows that cannot match</b> before a large join: a semi join with the small list of keys, or a Bloom filter of them.</li>
+<li><b>Let partial aggregation work:</b> built-in functions, not collect_list or pandas groups.</li>
+<li><b>Approximate:</b> sketches rather than exact distinct counts.</li>
+<li><b>Process only what is new,</b> and combine it with stored totals.</li>
+</ol>
+<h3>By hand: seven shuffles become two</h3>
+<pre>result = (clicks
+    .distinct()                                   # 1: all columns
+    .join(users, "user_id")                       # 2 and 3: both sides
+    .join(products, "product_id")                 # 4 and 5: both sides
+    .groupBy("user_id", "country", "category").count()       # 6
+    .orderBy("count"))                            # 7
+result.write.parquet(path)</pre>
+<p>This assumes no broadcast was chosen. Now question each step:</p>
+<ul>
+<li><b>distinct:</b> the cleaned table is already unique by event_id, which is a column here. Remove it. <b>One saved.</b></li>
+<li><b>products:</b> two columns of 500,000 rows. Broadcast it. <b>Two saved.</b></li>
+<li><b>orderBy:</b> readers of a file rarely need it. Remove it. <b>One saved.</b></li>
+<li><b>users and groupBy:</b> country depends only on user_id, so count per (user_id, category) first and join users afterwards. Arrange once by user_id and both steps can use it. <b>One saved.</b></li>
+</ul>
+<pre>counts = (clicks
+    .select("user_id", "product_id")              # 2 of 8 columns
+    .join(F.broadcast(products.select("product_id", "category")), "product_id")
+    .repartition("user_id")                       # 1
+    .groupBy("user_id", "category").count())      # reuses 1
+result = counts.join(users.select("user_id", "country"), "user_id")   # 2: users only</pre>
+<p>Two remain: clicks once, users once. The explicit repartition has a price: it moves every click instead of partial counts. It pays here because most (user, category) pairs occur only a few times, so partial counts would save little. If they were repeated often, let the groupBy do its own smaller shuffle and accept one more.</p>
+<p>Check the plan to see that the arrangement was reused: there should be no <code>Exchange</code> between the aggregate and the join on that side.</p>
+<h3>When exchanging data is right</h3>
+<ul>
+<li>To spread skewed or badly uneven partitions before expensive work.</li>
+<li>To write well-sized files for later readers.</li>
+<li>To shrink parallelism after a strong filter without slowing the scan.</li>
+<li>Where the alternative is worse: a broadcast that barely fits, or a cross join.</li>
+</ul>
 <h2>Partial aggregation</h2>
 <p><dfn>Partial aggregation</dfn> combines rows inside each map task first. It works if partial answers can be combined.</p>
 <div class="scroll"><table>
@@ -1437,7 +1732,7 @@ enriched.write.mode("overwrite").parquet("/shop/clicks_with_country")      # 2</
 <li>Spark plans 200 by default, whatever the data size.</li>
 <li>A reasonable start is shuffle size ÷ 128 MB, and preferably at least the number of slots.</li>
 <li><b>By hand:</b> a 300 GB shuffle in 200 partitions is 1.5 GB each, and several times that in memory, so it spills. 300 × 1,024 / 128 = <b>2,400</b> partitions.</li>
-<li>With adaptive execution, start high. It merges small neighbouring partitions after seeing their true sizes, aiming for 64 MB by default.</li>
+<li>With adaptive execution, start high. It merges small neighbouring partitions after seeing their true sizes, aiming for up to 64 MB. By default it stops earlier if slots would be left idle (<a href="#settings">Settings</a>).</li>
 </ul>
 <div class="scroll"><table>
 <tr><th></th><th>repartition(n)</th><th>coalesce(n)</th></tr>
@@ -1448,7 +1743,7 @@ enriched.write.mode("overwrite").parquet("/shop/clicks_with_country")      # 2</
 </table></div>
 
 <h3>Step by step: adaptive merging</h3>
-<p>Suppose a shuffle was planned with 8 partitions, and the target is 64 MB. After the map side finishes, the true sizes are known:</p>
+<p>Suppose a shuffle was planned with 8 partitions, and that it is set to aim for 64 MB. After the map side finishes, the true sizes are known:</p>
 <pre>partition        0    1    2    3     4    5    6    7
 size in MB      10   20   25    5    70   15   30   12
 
@@ -1591,6 +1886,9 @@ joined = views.join(prices, ["product_id", "salt"])</pre>
 </table></div>
 
 <h2>Check yourself</h2>
+<details class="q"><summary>How would you reduce the data exchanged between workers in an existing job?</summary>
+<ul><li>Measure: list each Exchange with its bytes. Start with the largest.</li><li>Can it go? Broadcast, reuse an arrangement, or drop a sort, distinct or repartition.</li><li>If not, can it shrink? Filter, select, aggregate before joining, smaller types, semi join first.</li></ul>
+<div class="then"><b>And when would you add a shuffle?</b> To fix skew before expensive work, or to write well-sized files.<br><b>And if it is already minimal?</b> Check that partitions are even and the right size, then machines.</div></details>
 <details class="q"><summary>You join two large tables and write the result. Describe every stage.</summary>
 <ul><li>Planning chooses columns, filters and the join algorithm; here, sort-merge.</li><li>Two map stages scan and write rows by hash of the key, with the same number of partitions.</li><li>When both finish, the engine may merge or split partitions, or switch to broadcast.</li><li>One join stage fetches matching partitions, sorts each side, merges, and writes.</li></ul>
 <div class="then"><b>And if one table is 5 MB?</b> A small job builds and sends a copy, then one stage scans the large table and looks rows up. No shuffle.<br><b>And if you then group by the join key?</b> Sort-merge has arranged the rows already, so no further shuffle is needed.</div></details>
@@ -1611,7 +1909,7 @@ joined = views.join(prices, ["product_id", "salt"])</pre>
 <div class="then"><b>And if they also want it by country and device?</b> Store a sketch per combination and merge. The number of combinations is the limit.</div></details>
 </section>
 
-<section class="mod" id="diagnosis" data-title="Diagnosing slow and failing jobs" data-num="5" data-min="55">
+<section class="mod" id="diagnosis" data-title="Diagnosing slow and failing jobs" data-num="5" data-min="85">
 <h1>Diagnosing slow and failing jobs</h1>
 <p class="lede">Find where the time goes before changing anything. Most wasted effort comes from tuning the wrong stage.</p>
 <h2>Goal of this module</h2>
@@ -1626,6 +1924,8 @@ joined = views.join(prices, ["product_id", "salt"])</pre>
 <p><b>Without it:</b> Someone doubles the memory after a failure and the job passes. The cause was one customer growing quickly, so it fails again next month at twice the price.</p>
 <h3>By the end you can</h3>
 <ul>
+<li>Find the cause of a slow job in the Spark UI.</li>
+<li>Read explain() output line by line.</li>
 <li>Use three numbers to tell uneven work, too much work and waiting apart.</li>
 <li>Match a symptom to likely causes, and name a cheap test for each.</li>
 <li>Restore service first, then fix the cause and prevent a repeat.</li>
@@ -1708,7 +2008,64 @@ rows read            0.39M   0.41M   0.41M     0.42M   44M</pre>
 <li><dfn>Fetch wait</dfn> is time the task sat with nothing to do because shuffle data had not arrived. A task busy computing while fetching shows little of it.</li>
 <li>If compute is most of it and the input is normal, look at the code: regular expressions, JSON parsing, UDFs.</li>
 </ul>
-<h2>Reading a plan</h2>
+<h2 id="sparkui">Reading the Spark UI</h2>
+<p>The <dfn>Spark UI</dfn> is the web page an application serves while it runs, usually on port 4040 of the driver. Afterwards, a <dfn>history server</dfn> can show it from saved logs. Platforms often link to it from the job.</p>
+<h3>The tabs, and the question each answers</h3>
+<div class="scroll"><table>
+<tr><th>Tab</th><th>Question</th><th>Look at</th></tr>
+<tr><td>Jobs</td><td>Which job took the time? Was there a gap?</td><td>Event timeline: gaps with no job are driver work, waiting or your own Python</td></tr>
+<tr><td>Stages</td><td>Which stage? How are its tasks spread?</td><td>Duration, tasks succeeded, input, output, shuffle read and write, spill</td></tr>
+<tr><td>SQL / DataFrame</td><td>What was the plan, with real numbers?</td><td>Rows and bytes at each operator, join types, time</td></tr>
+<tr><td>Executors</td><td>Are machines healthy and busy?</td><td>Active and dead executors, failed tasks, garbage collection time, storage memory</td></tr>
+<tr><td>Storage</td><td>Is the cache working?</td><td>Fraction cached, size in memory and on disk</td></tr>
+<tr><td>Environment</td><td>Which settings really applied?</td><td>Memory, cores, SQL settings</td></tr>
+</table></div>
+<h3>A route through it</h3>
+<ol>
+<li><b>SQL tab:</b> sort by duration and open the slowest query.</li>
+<li><b>Read the diagram</b> from scans to result. Note the numbers on each box: files read, rows out, shuffle bytes written.</li>
+<li><b>Find the largest fall or rise in rows.</b> A large fall late means filter earlier. A rise at a join means duplicate keys.</li>
+<li><b>Find the slow part,</b> and follow its job link to the <b>Stages</b> tab.</li>
+<li><b>Open the slowest stage.</b> Read the summary table: median against maximum.</li>
+<li><b>Event timeline</b> for the stage: one long bar is skew or a bad machine; a solid block is even work; many slivers are tiny tasks; white space is idle slots.</li>
+<li><b>Executors tab</b> if there are failures, long garbage collection or lost machines.</li>
+<li><b>Environment tab</b> before blaming a setting.</li>
+</ol>
+<h3>A query in the SQL tab</h3>
+<pre>Scan parquet clicks      partitions read 1   files 160   size read 5.0 GB   rows 200,000,000
+   |
+Filter                   rows 100,000,000
+   |
+BroadcastHashJoin        rows 100,000,000           ← BroadcastExchange  data size 14 MB
+   |
+HashAggregate (partial)  rows 3,200
+   |
+Exchange                 shuffle bytes written 120 KB   partitions 200
+   |
+AQEShuffleRead           coalesced, partitions 1
+   |
+HashAggregate (final)    rows 20</pre>
+<p>What this says: one folder was read, so pruning worked. The size read is a quarter of the table's 20 GB, so columns were pruned. The filter kept half the rows, after reading. The join neither lost nor multiplied rows. Partial aggregation cut 100 million rows to 3,200. The shuffle is trivial. <b>Almost all the cost is the scan,</b> so tuning the shuffle would be pointless.</p>
+<h3>Columns in the Stages tab</h3>
+<div class="scroll"><table>
+<tr><th>Column</th><th>Meaning</th></tr>
+<tr><td>Input</td><td>Bytes read from storage or cache</td></tr>
+<tr><td>Output</td><td>Bytes written to storage</td></tr>
+<tr><td>Shuffle write</td><td>Bytes this stage wrote for a later stage. High here means look at what the stage sends</td></tr>
+<tr><td>Shuffle read</td><td>Bytes this stage fetched</td></tr>
+<tr><td>Spill (memory), spill (disk)</td><td>Shown only if any task spilled (Module 3)</td></tr>
+<tr><td>Locality level</td><td>How near the data was: same process, same machine, same rack or anywhere. With object storage it matters little</td></tr>
+</table></div>
+<h3>Things that confuse people</h3>
+<ul>
+<li><b>Skipped stages</b> are good. Their shuffle files already existed and were reused.</li>
+<li><b>Several jobs for one action</b> are normal: broadcasts, sampling for sorts, and adaptive stages each appear.</li>
+<li><b>A stage's label</b> is usually the line that triggered it, not the slow line. Use the SQL diagram to see what it contains.</li>
+<li><b>Task time overlaps.</b> Total task time is summed over all slots, so an hour of it may be one minute of wall time.</li>
+<li><b>Failed tasks with a successful job</b> were retried. Read their errors: many indicate trouble coming.</li>
+<li><b>Boxes named WholeStageCodegen (2)</b> are the steps compiled together. The number matches <code>*(2)</code> in explain.</li>
+</ul>
+<h2>Reading a plan: the short version</h2>
 <ol>
 <li>Start at the scans. Are partition filters, pushed filters and columns what you expect?</li>
 <li>Count the <code>Exchange</code> operators. Can any be removed or made smaller?</li>
@@ -1718,6 +2075,90 @@ rows read            0.39M   0.41M   0.41M     0.42M   44M</pre>
 <li>Compare with the plan of a good run. A join that was broadcast last week may be sort-merge today.</li>
 </ol>
 
+<h2 id="explain">Reading explain() output</h2>
+<div class="scroll"><table>
+<tr><th>Call</th><th>Shows</th></tr>
+<tr><td><code>df.explain()</code></td><td>The physical plan</td></tr>
+<tr><td><code>df.explain(True)</code> or <code>"extended"</code></td><td>All four: parsed, analysed, optimised and physical</td></tr>
+<tr><td><code>df.explain("formatted")</code></td><td>A short tree with numbered steps, and details of each below. Easiest for large plans</td></tr>
+<tr><td><code>df.explain("cost")</code></td><td>The logical plan with estimated sizes, where known</td></tr>
+<tr><td><code>df.explain("codegen")</code></td><td>The generated code. Rarely needed</td></tr>
+</table></div>
+<p>explain is not an action: it does not run the query. So it shows estimates and intentions, not what happened.</p>
+<h3>How to read the tree</h3>
+<ul>
+<li><b>Start at the most indented lines</b> and read upwards. Data flows from the deepest line to the top.</li>
+<li>Under a join, <code>:-</code> begins the left side and <code>+-</code> the right.</li>
+<li><code>#12L</code> after a name is an internal number for that column. The L means a 64-bit whole number. The same number means the same column.</li>
+<li><code>*(2)</code> means compiled together with other lines marked 2. No star often means a step that could not be.</li>
+<li>Every <code>Exchange</code> is a stage boundary.</li>
+</ul>
+<h3>Step by step: a real-looking plan</h3>
+<pre>AdaptiveSparkPlan isFinalPlan=false                                      (10)
++- HashAggregate(keys=[country#40], functions=[count(1)])                 (9)
+   +- Exchange hashpartitioning(country#40, 200)                          (8)
+      +- HashAggregate(keys=[country#40], functions=[partial_count(1)])   (7)
+         +- Project [country#40]                                          (6)
+            +- SortMergeJoin [user_id#12L], [user_id#31L], Inner          (5)
+               :- Sort [user_id#12L ASC NULLS FIRST]                      (4)
+               :  +- Exchange hashpartitioning(user_id#12L, 200)          (3)
+               :     +- Filter isnotnull(user_id#12L)                     (2)
+               :        +- FileScan parquet [user_id#12L,event_date#19]   (1)
+               :             PartitionFilters: [event_date#19 = 2026-03-01]
+               :             PushedFilters: [IsNotNull(user_id)]
+               :             ReadSchema: struct&lt;user_id:bigint&gt;
+               +- Sort [user_id#31L ASC NULLS FIRST]
+                  +- Exchange hashpartitioning(user_id#31L, 200)
+                     +- Filter isnotnull(user_id#31L)
+                        +- FileScan parquet [user_id#31L,country#40]
+                             PartitionFilters: []
+                             PushedFilters: [IsNotNull(user_id)]
+                             ReadSchema: struct&lt;user_id:bigint,country:string&gt;</pre>
+<ol>
+<li><b>Scan:</b> PartitionFilters shows one folder. ReadSchema shows only user_id is read from the files; event_date comes from the folder name.</li>
+<li><b>Filter:</b> nulls removed. Added by the optimiser for the inner join.</li>
+<li><b>Exchange:</b> clicks shuffled by user_id into 200. <b>Stage boundary.</b></li>
+<li><b>Sort</b> within each partition, for the join.</li>
+<li><b>SortMergeJoin, Inner.</b> Both sides were shuffled, so neither was thought small.</li>
+<li><b>Project:</b> keep country only. (<em>Project</em> means choose columns.)</li>
+<li><b>Partial count</b> in each task.</li>
+<li><b>Exchange:</b> shuffle again, by country. The third in all.</li>
+<li><b>Final count.</b></li>
+<li><b>AdaptiveSparkPlan isFinalPlan=false:</b> this may change while running. The final version is in the SQL tab.</li>
+</ol>
+<p><b>What to conclude:</b> four stages and three exchanges. Pruning is good. The question is whether one whole day of clicks must be shuffled just to learn a country. Counting clicks per user first would send fewer rows into the join. Broadcasting users (two columns of 50 million rows, around a gigabyte) is probably too much.</p>
+<h3>Operators you will meet</h3>
+<div class="scroll"><table>
+<tr><th>Operator</th><th>Means</th><th>React</th></tr>
+<tr><td>FileScan</td><td>Reads files</td><td>Check its filters and ReadSchema</td></tr>
+<tr><td>ColumnarToRow</td><td>Turns column batches into rows</td><td>Normal</td></tr>
+<tr><td>Exchange hashpartitioning</td><td>Shuffle by key</td><td>Needed? Smaller?</td></tr>
+<tr><td>Exchange rangepartitioning</td><td>Shuffle for a global sort</td><td>Is the sort needed?</td></tr>
+<tr><td>Exchange SinglePartition</td><td>All rows to one task</td><td>Fine for a total. Alarming for a window</td></tr>
+<tr><td>Exchange RoundRobinPartitioning</td><td>repartition(n) with no key</td><td>Was it intended?</td></tr>
+<tr><td>BroadcastExchange</td><td>Copy to every executor</td><td>Is it really small?</td></tr>
+<tr><td>BroadcastHashJoin</td><td>Look up in the copied table</td><td>Usually good</td></tr>
+<tr><td>SortMergeJoin, ShuffledHashJoin</td><td>Join after shuffling both sides</td><td>Could one side be broadcast, or reduced?</td></tr>
+<tr><td>BroadcastNestedLoopJoin, CartesianProduct</td><td>Compare all pairs</td><td>Usually a missing equality condition</td></tr>
+<tr><td>HashAggregate, SortAggregate, ObjectHashAggregate</td><td>Aggregation by hash, by sorting, or with complex values</td><td>Look for partial_ below the Exchange</td></tr>
+<tr><td>BatchEvalPython, ArrowEvalPython</td><td>Plain, or pandas, UDF</td><td>Could a built-in do it? Does it run after filtering?</td></tr>
+<tr><td>Window</td><td>Window function</td><td>Which Exchange feeds it?</td></tr>
+<tr><td>TakeOrderedAndProject</td><td>Top N without a full sort</td><td>Good</td></tr>
+<tr><td>InMemoryTableScan</td><td>Reads cached data</td><td>Was it intended?</td></tr>
+<tr><td>ReusedExchange</td><td>Uses a shuffle or broadcast from elsewhere in the plan</td><td>Good</td></tr>
+<tr><td>AQEShuffleRead</td><td>Adaptive reading: coalesced or skewed</td><td>Shows what was merged or split</td></tr>
+</table></div>
+<h3>Five questions to ask of any plan</h3>
+<ol>
+<li>Are the <b>scans</b> pruned? PartitionFilters, PushedFilters, ReadSchema.</li>
+<li>How many <b>Exchanges</b>, and how many rows reach each?</li>
+<li>Is each <b>join</b> the type you expect?</li>
+<li>Is there a <b>partial</b> aggregate below each aggregating Exchange?</li>
+<li>Is there any <b>Python</b>, <b>SinglePartition</b> or <b>all-pairs join</b>?</li>
+</ol>
+<h3>Lab: what would you change?</h3>
+<p>Read each plan fragment and choose the best next step.</p>
+<div class="lab" id="lab-plans"></div>
 <h3>Step by step: comparing two plans</h3>
 <p>The same query, last week and today, simplified:</p>
 <pre>last week                                   today
@@ -1793,6 +2234,9 @@ BroadcastHashJoin                           SortMergeJoin
 <li>Splitting that task into 12 saves both 55 minutes and most of the bill.</li>
 </ul>
 <h2>Check yourself</h2>
+<details class="q"><summary>You are given a Spark UI for a slow job. Where do you look, in order?</summary>
+<ul><li>SQL tab: the slowest query, with rows and bytes at each step.</li><li>The stage behind the slow part: median against maximum for duration, shuffle read and spill.</li><li>The stage timeline: one long bar, a solid block, slivers or gaps.</li><li>Executors for failures and garbage collection; Environment to confirm settings.</li></ul>
+<div class="then"><b>And if there are long gaps between jobs?</b> Driver work, waiting for executors, listing or committing files, or your own Python.<br><b>And if a stage is skipped?</b> Its shuffle output was reused: good.</div></details>
 <details class="q"><summary>A daily job went from 1 hour to 9 overnight. Walk through your first ten minutes.</summary>
 <ul><li>Is anyone blocked? Can yesterday's data be served, or the last change undone?</li><li>Compare input size, code version, configuration and plan with the last good run.</li><li>Find the stage with the extra time, and compare wall, longest task and ideal.</li><li>Follow the branch: skew, more work, or time outside tasks.</li><li>Test the leading idea on a sample before rerunning everything.</li></ul>
 <div class="then"><b>And if the data and code are unchanged?</b> Consider shared clusters, storage throttling (the service limiting requests), table statistics, upkeep that did not run, and a size crossing the broadcast limit.<br><b>And if it is fast when rerun?</b> Suspect contention or a bad machine. Compare the two runs by machine and time of day.</div></details>
@@ -2834,6 +3278,41 @@ FROM v FULL OUTER JOIN o ON v.product_id = o.product_id</pre>
 
 <section class="mod" id="summary" data-title="Summary" data-min="0">
 <h1>Summary</h1>
+<h2 id="cheatsheet">Cheatsheet: speeding up a pipeline</h2>
+<p class="key"><b>FRESH</b> — <b>F</b>ind, <b>R</b>ead less, <b>E</b>xchange less, <b>S</b>pread evenly, <b>H</b>old and reuse. Work in this order. Change machines and settings last.</p>
+<div class="scroll"><table>
+<tr><th>Letter</th><th>Do</th><th>First things to try</th><th>You need it when you see</th></tr>
+<tr><td><b>F</b>ind</td><td>Locate the slow part before changing anything</td><td>SQL tab, then slowest stage. Wall time, longest task, ideal time. Is the job needed at all?</td><td>Always first</td></tr>
+<tr><td><b>R</b>ead less</td><td>Skip folders, files and columns</td><td>Filter on the folder column; name columns; use Parquet; plain filters; cluster; read only new data</td><td>Large input, few rows used</td></tr>
+<tr><td><b>E</b>xchange less</td><td>Move fewer rows and bytes, fewer times</td><td>Broadcast small tables; filter and aggregate before joins; reuse a key; drop sorts and distincts; built-ins instead of UDFs</td><td>Large shuffle write, many Exchanges</td></tr>
+<tr><td><b>S</b>pread evenly</td><td>Give tasks equal, right-sized work</td><td>Fix hot keys; 100–200 MB partitions; at least as many partitions as slots; compact small files</td><td>Maximum far above median, spill, idle slots, tiny tasks</td></tr>
+<tr><td><b>H</b>old and reuse</td><td>Do not compute twice</td><td>Persist a small, expensive, reused result; store shared tables; unpersist afterwards</td><td>The same scan or stage repeated</td></tr>
+</table></div>
+<h3>Then, and only then</h3>
+<ol>
+<li>Memory and cores per executor, for spill that remains.</li>
+<li>More machines, if slots are busy and work is even.</li>
+</ol>
+<h3>The first five minutes</h3>
+<ol>
+<li>What changed since it was fast?</li>
+<li>Which query and stage take the time?</li>
+<li>Maximum against median: is it one task, or all of them?</li>
+<li>Bytes read, bytes shuffled, rows out of each join: which number is surprising?</li>
+<li>Is anything computed twice?</li>
+</ol>
+<div class="scroll"><table>
+<tr><th>One symptom</th><th>Letter</th><th>First fix</th></tr>
+<tr><td>One task much slower, with more data</td><td>S</td><td>Find the hot key</td></tr>
+<tr><td>All tasks spill</td><td>S</td><td>More shuffle partitions; fewer columns</td></tr>
+<tr><td>Thousands of tiny tasks</td><td>S, R</td><td>Compact files; fewer partitions</td></tr>
+<tr><td>Huge scan, small result</td><td>R</td><td>Pruning and pushdown</td></tr>
+<tr><td>Huge shuffle, small table on one side</td><td>E</td><td>Broadcast</td></tr>
+<tr><td>Join output far above input</td><td>E</td><td>Remove duplicate keys</td></tr>
+<tr><td>Python step dominates</td><td>E</td><td>Built-ins, or a pandas UDF after filtering</td></tr>
+<tr><td>Same scan in several jobs</td><td>H</td><td>Persist, or store a table</td></tr>
+<tr><td>Nothing running for minutes</td><td>F</td><td>Driver work, queueing, listing files</td></tr>
+</table></div>
 <h2>Numbers</h2>
 <div class="scroll"><table>
 <tr><th>Quantity</th><th>Value</th></tr>
