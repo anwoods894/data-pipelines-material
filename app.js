@@ -301,8 +301,21 @@ function route() {
   mods.forEach(m => m.hidden = m !== cur); drawNav(cur);
   document.title = cur.dataset.title + ' · Data pipelines at scale';
   cur.querySelectorAll('.lab').forEach(l => { const k = l.id.slice(4); if (!built[k]) { built[k] = 1; labs[k](l); } });
+  const sec = at && at.closest('details.sec'); if (sec) sec.open = true;
   at && at !== cur ? at.scrollIntoView() : window.scrollTo(0, 0);
 }
+/* ---------- collapsible sections: one per h2 ---------- */
+mods.forEach(m => {
+  const heads = [...m.children].filter(e => e.tagName === 'H2'); if (heads.length < 2) return;
+  const secs = heads.map((hd, i) => {
+    const d = h('details', { class: 'sec' }), body = []; let e = hd.nextElementSibling;
+    while (e && e.tagName !== 'H2') { body.push(e); e = e.nextElementSibling; }
+    m.insertBefore(d, hd); d.append(h('summary', {}, hd), ...body); d.open = i === 0 || hd.hasAttribute('data-open'); return d;
+  });
+  const bar = h('div', { class: 'ctl secs' }); button(bar, 'Expand all', () => secs.forEach(d => d.open = true)); button(bar, 'Collapse all', () => secs.forEach(d => d.open = false));
+  m.insertBefore(bar, secs[0]);
+});
+addEventListener('beforeprint', () => document.querySelectorAll('details.sec').forEach(d => d.open = true));
 mods.forEach((m, i) => {
   const bar = h('div', { class: 'done' });
   if (+m.dataset.min) { const b = button(bar, '', () => { done[m.id] = !done[m.id]; store.set('done', done); lab(); drawNav(m); }); const lab = () => b.textContent = done[m.id] ? 'Mark as not done' : 'Mark as done'; lab(); }
