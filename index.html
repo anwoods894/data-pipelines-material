@@ -555,13 +555,17 @@ def reduce(product, values): return (product, sum(values))</pre>
 <tr><td><dfn>Stage</dfn></td><td>A run of steps that each partition can go through without needing rows from another partition</td><td>A shuffle: it ends one stage and starts the next</td><td>For a simple chain of steps, the number of shuffles + 1</td></tr>
 <tr><td><dfn>Task</dfn></td><td>One stage's steps, run on one partition, in one slot, on one executor</td><td>A partition</td><td>One per partition in the stage</td></tr>
 </table></div>
-<p>For <code>clicks.where("device = 'mobile'").groupBy("category").count().collect()</code>, if clicks had a category column:</p>
+<p>For <code>clicks.where("device = 'mobile'").groupBy("category").count().collect()</code>, where clicks is one day of data (20 GB) and has a category column:</p>
 <pre>1 job        one action: collect()
 ├─ stage 1   scan, filter, partial count, write shuffle
 │            160 tasks, one per input partition
 │            ── shuffle by category ──
 └─ stage 2   read shuffle, final count, send to driver
              200 tasks, one per shuffle partition</pre>
+<ul>
+<li><b>Why 160?</b> 20 GB = 20,480 MB, and Spark puts at most 128 MB in an input partition by default (<code>spark.sql.files.maxPartitionBytes</code>). 20,480 / 128 = 160. This assumes the files split cleanly at 128 MB, such as 160 files of that size.</li>
+<li><b>Why 200?</b> It is the default of <code>spark.sql.shuffle.partitions</code>, whatever the size of the data.</li>
+</ul>
 <ul>
 <li><b>Tasks in a stage run in parallel,</b> as many at once as there are slots. All do the same steps on different rows.</li>
 <li><b>Stages wait for the stages they read from.</b> Stage 2 starts after every stage 1 task has finished. Stages that do not depend on each other, such as the two sides of a join, can overlap.</li>
